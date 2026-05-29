@@ -1,0 +1,15 @@
+﻿{
+  "extends": "./tsconfig.json",
+  "include": ["server.ts", "src/server/**/*.ts"],
+  "exclude": ["node_modules", "dist", "build-server"],
+  "compilerOptions": {
+    "noEmit": false,
+    "outDir": "build-server",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "target": "ES2022",
+    "allowImportingTsExtensions": false,
+    "declaration": false,
+    "sourceMap": false
+  }
+}

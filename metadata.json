@@ -1,0 +1,5 @@
+{
+  "name": "ADB Fast Tools",
+  "description": "A modern, platform-like web interface for executing ADB commands and managing Android devices.",
+  "requestFramePermissions": []
+}

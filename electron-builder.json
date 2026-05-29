@@ -1,0 +1,29 @@
+﻿{
+  "appId": "com.adbfasttools.desktop",
+  "productName": "ADB Fast Tools",
+  "asar": false,
+  "directories": {
+    "output": "release"
+  },
+  "electronLanguages": [
+    "zh-CN",
+    "en-US"
+  ],
+  "files": [
+    "dist/**/*",
+    "build-server/**/*",
+    "electron/**/*",
+    "package.json"
+  ],
+  "win": {
+    "signAndEditExecutable": false,
+    "target": ["nsis"],
+    "artifactName": "ADB-Fast-Tools-Setup-${version}.${ext}"
+  },
+  "nsis": {
+    "oneClick": false,
+    "allowToChangeInstallationDirectory": true,
+    "createDesktopShortcut": true,
+    "createStartMenuShortcut": true
+  }
+}
