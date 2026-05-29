@@ -96,8 +96,8 @@ nsis:
     !macroend
 
     !addplugindir /x86-unicode "C:\Users\admin\AppData\Local\electron-builder\Cache\nsis\nsis-resources-3.4.1\plugins\x86-unicode"
-    !include "C:\Users\admin\AppData\Local\Temp\t-XAkrTs\0-messages.nsh"
-    !include "C:\Users\admin\AppData\Local\Temp\t-XAkrTs\1-messages.nsh"
+    !include "C:\Users\admin\AppData\Local\Temp\t-u56jpf\0-messages.nsh"
+    !include "C:\Users\admin\AppData\Local\Temp\t-u56jpf\1-messages.nsh"
 
     Var newStartMenuLink
     Var oldStartMenuLink

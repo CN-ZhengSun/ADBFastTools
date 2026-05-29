@@ -1,5 +1,4 @@
 import express from "express";
-import { createServer as createViteServer } from "vite";
 import path from "path";
 import { fileURLToPath } from "url";
 import { AdbShellManager } from "./src/server/adbShellManager.js";
@@ -24,6 +23,7 @@ export async function startServer(options) {
     registerFsRoutes(app);
     // Vite middleware for development
     if (!isProduction) {
+        const { createServer: createViteServer } = await import("vite");
         const vite = await createViteServer({
             server: { middlewareMode: true },
             appType: "spa",
