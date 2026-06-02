@@ -21,6 +21,9 @@ async function parseJsonResponse<T>(res: Response, url?: string): Promise<T> {
     if (res.status === 404 && url === '/api/ai/log-analyze') {
       throw new Error('AI分析接口不存在，请重启应用；若为安装版，请重新打包后再安装。');
     }
+    if (res.status === 404 && url?.startsWith('/api/startup-monitor')) {
+      throw new Error('启动自监测接口不存在，请重启源码服务后再试。');
+    }
     throw new Error(asErr.error || asErr.stderr || `请求失败（HTTP ${res.status}）`);
   }
   return data as T;

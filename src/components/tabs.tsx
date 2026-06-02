@@ -389,6 +389,8 @@ export function DebugTab({
   const [aiConclusion, setAiConclusion] = useState('');
   const [isAiAnalyzing, setIsAiAnalyzing] = useState(false);
   const [monitorStatus, setMonitorStatus] = useState('');
+  const [monitorStartedAt, setMonitorStartedAt] = useState<number | null>(null);
+  const [monitorElapsed, setMonitorElapsed] = useState(0);
   const notifiedIssueIdsRef = useRef<Set<string>>(new Set());
 
   const toPlainAiText = (raw: string) => {
@@ -654,6 +656,7 @@ export function DebugTab({
       return;
     }
 
+    const durationSeconds = 180;
     const pkg = analysisPkg.trim();
     if (!pkg) {
       addLog('请先输入启动自监测包名。');
@@ -664,15 +667,17 @@ export function DebugTab({
     setAnalysisReport(null);
     setLocalErrorCount(0);
     setLocalRiskLevel('无');
+    setMonitorStartedAt(Date.now());
+    setMonitorElapsed(0);
     setMonitorStatus('正在清空日志并启动实时采集...');
     addLog('启动自监测: 正在清空设备日志...');
-    addLog('启动自监测: 日志清空后会实时采集 120 秒；你现在可以启动目标应用复现问题。');
+    addLog(`启动自监测: 日志清空后会实时采集 ${durationSeconds} 秒；你现在可以启动目标应用复现问题。`);
     try {
       setMonitorStatus('实时采集中，可点击停止提前进入分析...');
       const result = await runDeepSeekStartupMonitor({
         device: selectedDevice,
         packageName: pkg,
-        durationSeconds: 120,
+        durationSeconds,
       });
       setMonitorStatus('采集结束，DeepSeek 网页分析完成。');
       setAiConclusion(toPlainAiText(result.conclusion || ''));
@@ -692,8 +697,17 @@ export function DebugTab({
       addLog(`启动自监测失败: ${e.message}`);
     } finally {
       setIsMonitoring(false);
+      setMonitorStartedAt(null);
     }
   };
+
+  useEffect(() => {
+    if (!monitorStartedAt) return;
+    const timer = window.setInterval(() => {
+      setMonitorElapsed(Math.floor((Date.now() - monitorStartedAt) / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [monitorStartedAt]);
 
   const severityClass = (severity: string) => {
     if (severity === 'critical') return 'text-red-400 border-red-500/30';
@@ -784,7 +798,7 @@ export function DebugTab({
               </div>
               {monitorStatus && (
                 <div className="text-xs text-zinc-400 bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-2">
-                  {monitorStatus}
+                  {monitorStatus}{monitorStartedAt ? ` 已运行 ${monitorElapsed}s / 180s` : ''}
                 </div>
               )}
 

@@ -681,7 +681,7 @@ export function registerAdbRoutes(app: Express, adbManager: AdbShellManager) {
     const durationSeconds =
       typeof body.durationSeconds === "number" && Number.isFinite(body.durationSeconds)
         ? Math.min(Math.max(Math.round(body.durationSeconds), 10), 180)
-        : 120;
+        : 180;
 
     if (!isNonEmptyString(packageName)) {
       res.status(400).json({ success: false, error: "请先输入待监测包名" });
