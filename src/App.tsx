@@ -625,6 +625,7 @@ export default function App() {
                   {activeTab === 'debug' && (
                     <DebugTab
                       executeCommand={executeCommand}
+                      selectedDevice={selectedDevice}
                       startStream={startStream}
                       stopStream={stopStream}
                       isStreaming={!!activeStream}

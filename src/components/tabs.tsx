@@ -7,7 +7,7 @@ import { ExecuteCommandFn, AddLogFn, StartStreamFn } from '../types/adb';
 import { useScreenStream } from '../hooks/useScreenStream';
 import { useDeviceInput } from '../hooks/useDeviceInput';
 import { analyzeLogs, LogAnalysisReport } from '../utils/logAnalysis';
-import { analyzeLogsWithAi } from '../services/adbApi';
+import { analyzeLogsWithAi, runDeepSeekStartupMonitor } from '../services/adbApi';
 import { AiModelConfig } from '../types/ai';
 
 export function ScreenMirror({ selectedDevice, isCasting, bitrate, addLog, showToast }: { selectedDevice: string; isCasting: boolean; bitrate: string; addLog: AddLogFn; showToast: (msg: string) => void }) {
@@ -352,6 +352,7 @@ export function AppTab({ executeCommand, addLog }: { executeCommand: ExecuteComm
 }
 export function DebugTab({
   executeCommand,
+  selectedDevice,
   startStream,
   stopStream,
   isStreaming,
@@ -363,6 +364,7 @@ export function DebugTab({
   setSelectedModelId,
 }: {
   executeCommand: ExecuteCommandFn;
+  selectedDevice: string;
   startStream: StartStreamFn;
   stopStream: () => void;
   isStreaming: boolean;
@@ -639,13 +641,42 @@ export function DebugTab({
     }
   };
 
-  useEffect(() => {
-    if (!isMonitoring) return;
-    const timer = setInterval(() => {
-      runAnalyze(true);
-    }, 15000);
-    return () => clearInterval(timer);
-  }, [isMonitoring, analysisPkg]);
+  const runStartupMonitor = async () => {
+    const pkg = analysisPkg.trim();
+    if (!pkg) {
+      addLog('请先输入启动自监测包名。');
+      return;
+    }
+    setIsMonitoring(true);
+    setAiConclusion('');
+    setAnalysisReport(null);
+    setLocalErrorCount(0);
+    setLocalRiskLevel('无');
+    addLog('启动自监测: 正在清空设备日志并开始实时采集...');
+    try {
+      const result = await runDeepSeekStartupMonitor({
+        device: selectedDevice,
+        packageName: pkg,
+        durationSeconds: 60,
+      });
+      setAiConclusion(toPlainAiText(result.conclusion || ''));
+      setLocalErrorCount(result.issueCount || 0);
+      setLocalRiskLevel((result.issueCount || 0) > 0 ? '低' : '无');
+      addLog(
+        `启动自监测完成: 扫描${result.scannedLines || 0}行，问题触发${result.issueCount || 0}处，上下文${result.contextLineCount || 0}行。`
+      );
+      if (result.issueFilePath) {
+        addLog(`问题日志文件: ${result.issueFilePath}`);
+      }
+      if (result.stderr?.trim()) {
+        addLog(result.stderr.trim());
+      }
+    } catch (e: any) {
+      addLog(`启动自监测失败: ${e.message}`);
+    } finally {
+      setIsMonitoring(false);
+    }
+  };
 
   const severityClass = (severity: string) => {
     if (severity === 'critical') return 'text-red-400 border-red-500/30';
@@ -727,11 +758,12 @@ export function DebugTab({
                   {isAnalyzing ? '分析中...' : '分析当前日志'}
                 </Button>
                 <Button
-                  onClick={() => setIsMonitoring((v) => !v)}
-                  variant={isMonitoring ? 'danger' : 'primary'}
+                  onClick={runStartupMonitor}
+                  variant="primary"
                   className="flex-1"
+                  disabled={isMonitoring}
                 >
-                  {isMonitoring ? '停止自动监测(15s)' : '启动自动监测(15s)'}
+                  {isMonitoring ? '启动自监测中...' : '启动自监测'}
                 </Button>
               </div>
 

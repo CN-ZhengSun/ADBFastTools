@@ -3,6 +3,7 @@ import fs from "fs";
 import path from "path";
 import type { Express } from "express";
 import { AdbShellManager } from "../adbShellManager.js";
+import { analyzeWithDeepSeekWeb } from "../deepseekWebAutomation.js";
 
 type DeviceRow = {
   id: string;
@@ -22,6 +23,12 @@ type AiLogAnalyzeBody = {
   summary?: string;
   filteredLogs?: string[];
   sampleLogs?: string[];
+};
+
+type StartupMonitorBody = {
+  device?: string;
+  packageName?: string;
+  durationSeconds?: number;
 };
 
 const SCREENSHOT_REDIRECT_RE =
@@ -92,6 +99,156 @@ function validateExecuteCommand(command: unknown): { ok: true; command: string }
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
+}
+
+function isErrorLevelLogLine(line: string) {
+  const text = line.trim();
+  const threadtimeMatch = text.match(
+    /^\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+\d+\s+([VDIWEF])\s+/i
+  );
+  if (threadtimeMatch?.[1]?.toUpperCase() === "E") return true;
+
+  const briefMatch = text.match(/^([VDIWEF])\/[^\s:]+/i);
+  return briefMatch?.[1]?.toUpperCase() === "E";
+}
+
+function isRuleIssueLine(line: string) {
+  return /ANR in|Application Not Responding|FATAL EXCEPTION|AndroidRuntime|RuntimeException|IllegalStateException|NullPointerException|signal\s+\d+\s+\(SIG[A-Z0-9]+\)|Process\s+[A-Za-z0-9._:$]+\s+has died|\bwatchdog\b/i.test(
+    line
+  );
+}
+
+function buildContextLines(lines: string[], triggerIndexes: number[], context = 50) {
+  if (triggerIndexes.length === 0) {
+    return { output: [] as string[], ranges: [] as Array<{ start: number; end: number }> };
+  }
+
+  const ranges = triggerIndexes
+    .map((idx) => ({
+      start: Math.max(0, idx - context),
+      end: Math.min(lines.length - 1, idx + context),
+    }))
+    .sort((a, b) => a.start - b.start);
+
+  const merged: Array<{ start: number; end: number }> = [];
+  for (const range of ranges) {
+    const previous = merged[merged.length - 1];
+    if (!previous || range.start > previous.end + 1) {
+      merged.push({ ...range });
+    } else {
+      previous.end = Math.max(previous.end, range.end);
+    }
+  }
+
+  const output: string[] = [];
+  for (const range of merged) {
+    output.push(`==== 问题日志上下文: L${range.start + 1}-L${range.end + 1} ====`);
+    for (let i = range.start; i <= range.end; i += 1) {
+      output.push(`L${i + 1}: ${lines[i]}`);
+    }
+  }
+
+  return { output, ranges: merged };
+}
+
+function buildDeepSeekStartupPrompt(params: {
+  packageName: string;
+  issueFilePath: string;
+  totalLines: number;
+  issueCount: number;
+  issueLogs: string;
+}) {
+  return [
+    "你是 Android 启动日志分析助手。请分析下面的问题日志上下文，判断目标应用启动阶段是否存在 ANR、崩溃、无响应、E级错误或其他风险。",
+    "",
+    `目标包名: ${params.packageName || "未指定"}`,
+    `问题日志文件: ${params.issueFilePath}`,
+    `问题日志总行数: ${params.totalLines}`,
+    `本地触发点数量: ${params.issueCount}`,
+    "",
+    "日志内容如下，证据必须引用这里的 L 行号：",
+    params.issueLogs,
+    "",
+    "请严格按以下纯文本格式输出，不要使用 Markdown 符号，不要使用 #、**、```、项目符号：",
+    "",
+    "一、总体风险结论",
+    "根据分析，......",
+    "",
+    "二、错误清单",
+    "1. 高风险错误",
+    "(1) 错误标题",
+    "错误原因：......",
+    "风险影响：......",
+    "证据：Lx, Ly 或 Lx-Ly",
+    "2. 中风险错误",
+    "(1) 错误标题",
+    "错误原因：......",
+    "风险影响：......",
+    "证据：Lx, Ly 或 Lx-Ly",
+    "3. 低风险错误",
+    "(1) 错误标题",
+    "错误原因：......",
+    "风险影响：......",
+    "证据：Lx, Ly 或 Lx-Ly",
+    "",
+    "三、建议动作",
+    "1. 标题名称",
+    "参考建议：......",
+    "2. 标题名称",
+    "参考建议：......",
+    "",
+    "硬性要求：",
+    "相同类型错误要合并说明，不同类型错误要展开说明。",
+    "错误清单必须按高风险、中风险、低风险排序。",
+    "所有 E 级日志只要出现就必须解释是什么错误、有什么影响；如果不影响应用可用性，归为低风险。",
+    "证据只能写日志文件行号，不要粘贴原始日志。",
+    "建议动作里不要出现“建议标题”字样，说明行统一使用“参考建议：”。",
+  ].join("\n");
+}
+
+function captureStartupLogcat(
+  durationSeconds: number,
+  device?: string
+): Promise<{ lines: string[]; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const args: string[] = [];
+    if (device && device !== "all") {
+      args.push("-s", device);
+    }
+    args.push("logcat");
+
+    const child = spawn("adb", args, { shell: false });
+    const lines: string[] = [];
+    let stdoutBuffer = "";
+    let stderr = "";
+    let completed = false;
+
+    const finish = () => {
+      if (completed) return;
+      completed = true;
+      if (stdoutBuffer.trim()) lines.push(stdoutBuffer.trimEnd());
+      resolve({ lines, stderr });
+    };
+
+    child.stdout.on("data", (data: Buffer) => {
+      stdoutBuffer += data.toString();
+      const chunks = stdoutBuffer.split("\n");
+      stdoutBuffer = chunks.pop() || "";
+      for (const line of chunks) {
+        if (line.trim()) lines.push(line.trimEnd());
+      }
+    });
+    child.stderr.on("data", (data: Buffer) => {
+      stderr += data.toString();
+    });
+    child.on("error", reject);
+    child.on("close", finish);
+
+    setTimeout(() => {
+      child.kill();
+      finish();
+    }, durationSeconds * 1000);
+  });
 }
 
 async function callAiWithFallback(
@@ -492,6 +649,86 @@ export function registerAdbRoutes(app: Express, adbManager: AdbShellManager) {
     const { address } = req.body;
     const { stdout, stderr } = await adbManager.executeSafe(`disconnect ${address}`);
     res.json({ stdout, stderr });
+  });
+
+  app.post("/api/startup-monitor/deepseek-web", async (req, res) => {
+    const body = (req.body ?? {}) as StartupMonitorBody;
+    const packageName = body.packageName?.trim() || "";
+    const device = body.device?.trim();
+    const durationSeconds =
+      typeof body.durationSeconds === "number" && Number.isFinite(body.durationSeconds)
+        ? Math.min(Math.max(Math.round(body.durationSeconds), 10), 180)
+        : 60;
+
+    if (!isNonEmptyString(packageName)) {
+      res.status(400).json({ success: false, error: "请先输入待监测包名" });
+      return;
+    }
+
+    try {
+      await adbManager.executeSafe("logcat -c", device);
+      const { lines, stderr } = await captureStartupLogcat(durationSeconds, device);
+      const normalizedPkg = packageName.toLowerCase();
+      const triggerIndexes: number[] = [];
+
+      for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i];
+        const lower = line.toLowerCase();
+        const packageMatched = lower.includes(normalizedPkg);
+        const hasProblem = isErrorLevelLogLine(line) || isRuleIssueLine(line);
+        if (hasProblem && packageMatched) {
+          triggerIndexes.push(i);
+        }
+      }
+
+      const { output: issueLogs, ranges } = buildContextLines(lines, triggerIndexes, 50);
+      const logsDir = path.join(process.cwd(), "logs");
+      fs.mkdirSync(logsDir, { recursive: true });
+      const rawFilePath = path.join(logsDir, "startup-monitor.raw.log");
+      const issueFilePath = path.join(logsDir, "startup-monitor-issues.txt");
+      fs.writeFileSync(rawFilePath, lines.join("\n"), "utf8");
+      fs.writeFileSync(issueFilePath, issueLogs.join("\n"), "utf8");
+
+      if (triggerIndexes.length === 0) {
+        res.json({
+          success: true,
+          conclusion: "一、总体风险结论\n本地启动自监测未发现与目标包名相关的问题日志，因此未调用 DeepSeek 网页分析。\n\n二、错误清单\n1. 高风险错误\n未发现\n2. 中风险错误\n未发现\n3. 低风险错误\n未发现\n\n三、建议动作\n1. 保持现有监测\n参考建议：如仍怀疑启动异常，可延长监测时间或在复现问题时重新执行启动自监测。",
+          scannedLines: lines.length,
+          issueCount: 0,
+          contextLineCount: 0,
+          rawFilePath,
+          issueFilePath,
+          stderr,
+        });
+        return;
+      }
+
+      const prompt = buildDeepSeekStartupPrompt({
+        packageName,
+        issueFilePath,
+        totalLines: issueLogs.length,
+        issueCount: triggerIndexes.length,
+        issueLogs: issueLogs.join("\n"),
+      });
+      const conclusion = await analyzeWithDeepSeekWeb({ prompt });
+
+      res.json({
+        success: true,
+        conclusion,
+        scannedLines: lines.length,
+        issueCount: triggerIndexes.length,
+        contextLineCount: issueLogs.length,
+        contextRangeCount: ranges.length,
+        rawFilePath,
+        issueFilePath,
+        stderr,
+      });
+    } catch (e: any) {
+      res.status(500).json({
+        success: false,
+        error: e?.message || "启动自监测失败",
+      });
+    }
   });
 
   app.post("/api/ai/log-analyze", async (req, res) => {

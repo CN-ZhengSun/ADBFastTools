@@ -23,3 +23,22 @@ export type AiAnalyzeResponse = {
   chunkCount?: number;
   error?: string;
 };
+
+export type DeepSeekStartupMonitorRequest = {
+  device?: string;
+  packageName: string;
+  durationSeconds?: number;
+};
+
+export type DeepSeekStartupMonitorResponse = {
+  success: boolean;
+  conclusion?: string;
+  scannedLines?: number;
+  issueCount?: number;
+  contextLineCount?: number;
+  contextRangeCount?: number;
+  rawFilePath?: string;
+  issueFilePath?: string;
+  stderr?: string;
+  error?: string;
+};

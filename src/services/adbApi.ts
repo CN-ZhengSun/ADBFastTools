@@ -1,5 +1,5 @@
 ﻿import { Device } from '../types/adb';
-import { AiAnalyzeRequest, AiAnalyzeResponse } from '../types/ai';
+import { AiAnalyzeRequest, AiAnalyzeResponse, DeepSeekStartupMonitorRequest, DeepSeekStartupMonitorResponse } from '../types/ai';
 
 type ApiError = { success?: false; error?: string; stderr?: string };
 type ExecuteResponse = { success?: boolean; stdout?: string; stderr?: string; error?: string };
@@ -76,4 +76,10 @@ export function buildStreamUrl(command: string, device: string, filters?: string
 
 export async function analyzeLogsWithAi(payload: AiAnalyzeRequest): Promise<AiAnalyzeResponse> {
   return postJson<AiAnalyzeResponse>('/api/ai/log-analyze', payload);
+}
+
+export async function runDeepSeekStartupMonitor(
+  payload: DeepSeekStartupMonitorRequest
+): Promise<DeepSeekStartupMonitorResponse> {
+  return postJson<DeepSeekStartupMonitorResponse>('/api/startup-monitor/deepseek-web', payload);
 }
