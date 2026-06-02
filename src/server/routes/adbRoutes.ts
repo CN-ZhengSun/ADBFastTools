@@ -31,6 +31,8 @@ type StartupMonitorBody = {
   durationSeconds?: number;
 };
 
+let activeStartupLogcat: { child: ReturnType<typeof spawn>; stop: () => void } | null = null;
+
 const SCREENSHOT_REDIRECT_RE =
   /^exec-out\s+screencap\s+-p\s*>\s*(?:"([^"]+)"|'([^']+)'|(.+))$/i;
 
@@ -226,6 +228,9 @@ function captureStartupLogcat(
     const finish = () => {
       if (completed) return;
       completed = true;
+      if (activeStartupLogcat?.child === child) {
+        activeStartupLogcat = null;
+      }
       if (stdoutBuffer.trim()) lines.push(stdoutBuffer.trimEnd());
       resolve({ lines, stderr });
     };
@@ -244,10 +249,19 @@ function captureStartupLogcat(
     child.on("error", reject);
     child.on("close", finish);
 
-    setTimeout(() => {
+    const timer = setTimeout(() => {
       child.kill();
       finish();
     }, durationSeconds * 1000);
+
+    activeStartupLogcat = {
+      child,
+      stop: () => {
+        clearTimeout(timer);
+        child.kill();
+        finish();
+      },
+    };
   });
 }
 
@@ -651,6 +665,15 @@ export function registerAdbRoutes(app: Express, adbManager: AdbShellManager) {
     res.json({ stdout, stderr });
   });
 
+  app.post("/api/startup-monitor/stop", (req, res) => {
+    if (!activeStartupLogcat) {
+      res.json({ success: true, stopped: false });
+      return;
+    }
+    activeStartupLogcat.stop();
+    res.json({ success: true, stopped: true });
+  });
+
   app.post("/api/startup-monitor/deepseek-web", async (req, res) => {
     const body = (req.body ?? {}) as StartupMonitorBody;
     const packageName = body.packageName?.trim() || "";
@@ -658,7 +681,7 @@ export function registerAdbRoutes(app: Express, adbManager: AdbShellManager) {
     const durationSeconds =
       typeof body.durationSeconds === "number" && Number.isFinite(body.durationSeconds)
         ? Math.min(Math.max(Math.round(body.durationSeconds), 10), 180)
-        : 60;
+        : 120;
 
     if (!isNonEmptyString(packageName)) {
       res.status(400).json({ success: false, error: "请先输入待监测包名" });

@@ -7,7 +7,7 @@ import { ExecuteCommandFn, AddLogFn, StartStreamFn } from '../types/adb';
 import { useScreenStream } from '../hooks/useScreenStream';
 import { useDeviceInput } from '../hooks/useDeviceInput';
 import { analyzeLogs, LogAnalysisReport } from '../utils/logAnalysis';
-import { analyzeLogsWithAi, runDeepSeekStartupMonitor } from '../services/adbApi';
+import { analyzeLogsWithAi, runDeepSeekStartupMonitor, stopStartupMonitor } from '../services/adbApi';
 import { AiModelConfig } from '../types/ai';
 
 export function ScreenMirror({ selectedDevice, isCasting, bitrate, addLog, showToast }: { selectedDevice: string; isCasting: boolean; bitrate: string; addLog: AddLogFn; showToast: (msg: string) => void }) {
@@ -388,6 +388,7 @@ export function DebugTab({
   const [isAnalysisPackageBrowserOpen, setIsAnalysisPackageBrowserOpen] = useState(false);
   const [aiConclusion, setAiConclusion] = useState('');
   const [isAiAnalyzing, setIsAiAnalyzing] = useState(false);
+  const [monitorStatus, setMonitorStatus] = useState('');
   const notifiedIssueIdsRef = useRef<Set<string>>(new Set());
 
   const toPlainAiText = (raw: string) => {
@@ -642,6 +643,17 @@ export function DebugTab({
   };
 
   const runStartupMonitor = async () => {
+    if (isMonitoring) {
+      setMonitorStatus('正在停止采集，等待已采集日志分析...');
+      addLog('启动自监测: 已发送停止采集请求，等待后端处理已采集日志...');
+      try {
+        await stopStartupMonitor();
+      } catch (e: any) {
+        addLog(`停止启动自监测失败: ${e.message}`);
+      }
+      return;
+    }
+
     const pkg = analysisPkg.trim();
     if (!pkg) {
       addLog('请先输入启动自监测包名。');
@@ -652,13 +664,17 @@ export function DebugTab({
     setAnalysisReport(null);
     setLocalErrorCount(0);
     setLocalRiskLevel('无');
-    addLog('启动自监测: 正在清空设备日志并开始实时采集...');
+    setMonitorStatus('正在清空日志并启动实时采集...');
+    addLog('启动自监测: 正在清空设备日志...');
+    addLog('启动自监测: 日志清空后会实时采集 120 秒；你现在可以启动目标应用复现问题。');
     try {
+      setMonitorStatus('实时采集中，可点击停止提前进入分析...');
       const result = await runDeepSeekStartupMonitor({
         device: selectedDevice,
         packageName: pkg,
-        durationSeconds: 60,
+        durationSeconds: 120,
       });
+      setMonitorStatus('采集结束，DeepSeek 网页分析完成。');
       setAiConclusion(toPlainAiText(result.conclusion || ''));
       setLocalErrorCount(result.issueCount || 0);
       setLocalRiskLevel((result.issueCount || 0) > 0 ? '低' : '无');
@@ -672,6 +688,7 @@ export function DebugTab({
         addLog(result.stderr.trim());
       }
     } catch (e: any) {
+      setMonitorStatus('启动自监测失败。');
       addLog(`启动自监测失败: ${e.message}`);
     } finally {
       setIsMonitoring(false);
@@ -759,13 +776,17 @@ export function DebugTab({
                 </Button>
                 <Button
                   onClick={runStartupMonitor}
-                  variant="primary"
+                  variant={isMonitoring ? 'danger' : 'primary'}
                   className="flex-1"
-                  disabled={isMonitoring}
                 >
-                  {isMonitoring ? '启动自监测中...' : '启动自监测'}
+                  {isMonitoring ? '停止自监测' : '启动自监测'}
                 </Button>
               </div>
+              {monitorStatus && (
+                <div className="text-xs text-zinc-400 bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-2">
+                  {monitorStatus}
+                </div>
+              )}
 
               {analysisReport && (
                 <div className="bg-zinc-950 border border-zinc-800 rounded-lg p-3 space-y-3">

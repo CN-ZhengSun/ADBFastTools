@@ -42,3 +42,9 @@ export type DeepSeekStartupMonitorResponse = {
   stderr?: string;
   error?: string;
 };
+
+export type StopStartupMonitorResponse = {
+  success: boolean;
+  stopped?: boolean;
+  error?: string;
+};

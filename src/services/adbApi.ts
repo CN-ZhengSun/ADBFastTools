@@ -1,5 +1,5 @@
 ﻿import { Device } from '../types/adb';
-import { AiAnalyzeRequest, AiAnalyzeResponse, DeepSeekStartupMonitorRequest, DeepSeekStartupMonitorResponse } from '../types/ai';
+import { AiAnalyzeRequest, AiAnalyzeResponse, DeepSeekStartupMonitorRequest, DeepSeekStartupMonitorResponse, StopStartupMonitorResponse } from '../types/ai';
 
 type ApiError = { success?: false; error?: string; stderr?: string };
 type ExecuteResponse = { success?: boolean; stdout?: string; stderr?: string; error?: string };
@@ -82,4 +82,8 @@ export async function runDeepSeekStartupMonitor(
   payload: DeepSeekStartupMonitorRequest
 ): Promise<DeepSeekStartupMonitorResponse> {
   return postJson<DeepSeekStartupMonitorResponse>('/api/startup-monitor/deepseek-web', payload);
+}
+
+export async function stopStartupMonitor(): Promise<StopStartupMonitorResponse> {
+  return postJson<StopStartupMonitorResponse>('/api/startup-monitor/stop', {});
 }
