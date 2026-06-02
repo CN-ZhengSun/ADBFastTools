@@ -20,6 +20,7 @@ type DeepSeekWebOptions = {
 
 const DEEPSEEK_URL = "https://chat.deepseek.com/";
 const STEP_DELAY_MS = 2000;
+const SEND_BUTTON_XPATH = '//*[@id="root"]/div/div[2]/div[1]/div[1]/div[2]/div[2]/div[1]';
 
 function sleep(ms = STEP_DELAY_MS) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -194,18 +195,43 @@ function buildFillPromptScript(prompt: string) {
 function buildClickSendScript() {
   return `
 (() => {
+  const deepSeekSendXPath = ${JSON.stringify(SEND_BUTTON_XPATH)};
   const visible = (el) => {
+    if (!el || !(el instanceof Element)) return false;
     const rect = el.getBoundingClientRect();
     const style = window.getComputedStyle(el);
     return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
   };
-  const buttons = Array.from(document.querySelectorAll('button')).filter((button) => visible(button) && !button.disabled);
-  const sendButton =
-    buttons.find((button) => /send|发送|提交|arrow-up/i.test([button.innerText, button.title, button.ariaLabel, button.className].join(' '))) ||
-    buttons[buttons.length - 1];
-  if (!sendButton) return { ok: false, error: 'DeepSeek send button was not found.' };
-  sendButton.click();
-  return { ok: true };
+  const clickTarget = (target, source) => {
+    if (!target || !visible(target)) return null;
+    target.scrollIntoView({ block: 'center', inline: 'center' });
+    target.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+    target.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
+    target.click();
+    return { ok: true, source };
+  };
+
+  const xpathTarget = document.evaluate(
+    deepSeekSendXPath,
+    document,
+    null,
+    XPathResult.FIRST_ORDERED_NODE_TYPE,
+    null
+  ).singleNodeValue;
+  const xpathResult = clickTarget(xpathTarget, 'xpath');
+  if (xpathResult) return xpathResult;
+
+  const candidates = Array.from(document.querySelectorAll('button,[role="button"],[aria-label],svg,path,div'));
+  const sendTarget = candidates.find((el) => {
+    const text = [el.innerText, el.title, el.ariaLabel, el.className, el.getAttribute?.('data-testid')]
+      .filter(Boolean)
+      .join(' ');
+    return visible(el) && /send|submit|arrow-up|\\u53d1\\u9001|\\u63d0\\u4ea4/i.test(text);
+  });
+  const sendResult = clickTarget(sendTarget, 'selector');
+  if (sendResult) return sendResult;
+
+  return { ok: false, error: 'DeepSeek send button was not found. XPath target is missing or hidden.' };
 })()
 `;
 }
@@ -214,7 +240,7 @@ function buildExtractScript() {
   return `
 (() => {
   const text = document.body?.innerText || '';
-  const marker = '一、总体风险结论';
+  const marker = '\\u4e00\\u3001\\u603b\\u4f53\\u98ce\\u9669\\u7ed3\\u8bba';
   const index = text.lastIndexOf(marker);
   if (index < 0) return '';
   return text.slice(index).trim();
@@ -294,7 +320,7 @@ export async function analyzeWithDeepSeekWeb(options: DeepSeekWebOptions): Promi
           stableSince = 0;
           lastText = text;
         }
-        if (stableSince >= 5 && /三、建议动作/.test(text)) {
+        if (stableSince >= 5 && /\\u4e09\\u3001\\u5efa\\u8bae\\u52a8\\u4f5c/.test(text)) {
           return text;
         }
       }
