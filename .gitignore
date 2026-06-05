@@ -10,5 +10,9 @@ coverage/
 !.env.example
 
 logs/
-AIModles/
-AIModels/
+AIModles/*
+!AIModles/
+!AIModles/modles.md
+AIModels/*
+!AIModels/
+!AIModels/models.md
