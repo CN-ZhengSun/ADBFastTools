@@ -13,6 +13,7 @@
     "dist/**/*",
     "build-server/**/*",
     "electron/**/*",
+    "AIModles/modles.md",
     "package.json"
   ],
   "win": {
