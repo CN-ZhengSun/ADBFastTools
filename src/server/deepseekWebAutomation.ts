@@ -18,12 +18,76 @@ type DeepSeekWebOptions = {
   timeoutMs?: number;
 };
 
+type CookieLike = {
+  name?: string;
+  value?: string;
+  domain?: string;
+  path?: string;
+  expires?: number;
+  expirationDate?: number;
+  httpOnly?: boolean;
+  secure?: boolean;
+  sameSite?: string;
+};
+
 const DEEPSEEK_URL = "https://chat.deepseek.com/";
 const STEP_DELAY_MS = 2000;
 const SEND_BUTTON_XPATH = '//*[@id="root"]/div/div[2]/div[1]/div[1]/div[2]/div[2]/div[1]';
 
 function sleep(ms = STEP_DELAY_MS) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function getDeepSeekSessionPaths() {
+  const appData =
+    process.env.APPDATA ||
+    (process.platform === "win32"
+      ? path.join(os.homedir(), "AppData", "Roaming")
+      : path.join(os.homedir(), ".config"));
+  const sessionRoot =
+    process.env.ADB_FAST_TOOLS_DEEPSEEK_SESSION_DIR ||
+    path.join(appData, "ADB Fast Tools", "deepseek-web");
+  const profileDir =
+    process.env.ADB_FAST_TOOLS_DEEPSEEK_PROFILE_DIR ||
+    path.join(sessionRoot, "profile");
+  const cookieFilePath =
+    process.env.ADB_FAST_TOOLS_DEEPSEEK_COOKIE_FILE ||
+    path.join(sessionRoot, "deepseek-cookies.json");
+  return { sessionRoot, profileDir, cookieFilePath };
+}
+
+function normalizeSameSite(value: unknown): "Strict" | "Lax" | "None" | undefined {
+  if (typeof value !== "string") return undefined;
+  const normalized = value.toLowerCase();
+  if (normalized.includes("strict")) return "Strict";
+  if (normalized.includes("lax")) return "Lax";
+  if (normalized.includes("none") || normalized.includes("no_restriction")) return "None";
+  return undefined;
+}
+
+function readCookieFile(cookieFilePath: string) {
+  if (!fs.existsSync(cookieFilePath)) return [];
+  const raw = fs.readFileSync(cookieFilePath, "utf8");
+  const parsed = JSON.parse(raw) as unknown;
+  const source = Array.isArray(parsed) ? parsed : (parsed as { cookies?: unknown[] })?.cookies;
+  if (!Array.isArray(source)) return [];
+
+  return source
+    .map((cookie: CookieLike) => {
+      if (!cookie?.name || cookie.value === undefined) return null;
+      const expires = cookie.expires ?? cookie.expirationDate;
+      return {
+        name: String(cookie.name),
+        value: String(cookie.value),
+        domain: cookie.domain || ".deepseek.com",
+        path: cookie.path || "/",
+        expires: typeof expires === "number" && expires > 0 ? expires : undefined,
+        httpOnly: Boolean(cookie.httpOnly),
+        secure: cookie.secure !== false,
+        sameSite: normalizeSameSite(cookie.sameSite),
+      };
+    })
+    .filter(Boolean);
 }
 
 function findBrowserExecutable(): string | null {
@@ -258,6 +322,31 @@ async function waitForInputBox(client: CdpClient, timeoutMs: number) {
   throw new Error("DeepSeek input box was not found within 180 seconds. Please sign in on the opened page and retry.");
 }
 
+async function importDeepSeekCookies(client: CdpClient, cookieFilePath: string) {
+  const cookies = readCookieFile(cookieFilePath);
+  if (cookies.length === 0) return 0;
+  await client.send("Network.enable");
+  await client.send("Network.setCookies", { cookies });
+  await client.send("Page.navigate", { url: DEEPSEEK_URL });
+  await sleep();
+  return cookies.length;
+}
+
+async function exportDeepSeekCookies(client: CdpClient, cookieFilePath: string) {
+  await client.send("Network.enable");
+  const result = await client.send("Network.getAllCookies");
+  const cookies = Array.isArray(result?.cookies)
+    ? result.cookies.filter((cookie: CookieLike) => {
+        const domain = cookie.domain || "";
+        return domain.includes("deepseek.com");
+      })
+    : [];
+  if (cookies.length === 0) return 0;
+  fs.mkdirSync(path.dirname(cookieFilePath), { recursive: true });
+  fs.writeFileSync(cookieFilePath, JSON.stringify({ cookies }, null, 2), "utf8");
+  return cookies.length;
+}
+
 export async function analyzeWithDeepSeekWeb(options: DeepSeekWebOptions): Promise<string> {
   const browserPath = findBrowserExecutable();
   if (!browserPath) {
@@ -266,7 +355,8 @@ export async function analyzeWithDeepSeekWeb(options: DeepSeekWebOptions): Promi
 
   const timeoutMs = options.timeoutMs ?? 300000;
   const port = await findAvailablePort();
-  const profileDir = path.join(process.cwd(), "logs", "deepseek-web-profile");
+  const { sessionRoot, profileDir, cookieFilePath } = getDeepSeekSessionPaths();
+  fs.mkdirSync(sessionRoot, { recursive: true });
   fs.mkdirSync(profileDir, { recursive: true });
 
   let child: ChildProcess | null = spawn(
@@ -282,15 +372,19 @@ export async function analyzeWithDeepSeekWeb(options: DeepSeekWebOptions): Promi
   );
 
   let ws: WebSocket | null = null;
+  let client: CdpClient | null = null;
   try {
     const wsUrl = await waitForDeepSeekTarget(port, 30000);
     await sleep();
 
     ws = await connectWebSocket(wsUrl);
-    const client = new CdpClient(ws);
+    client = new CdpClient(ws);
     await client.send("Runtime.enable");
     await client.send("Page.enable");
     await client.send("Page.bringToFront");
+    await sleep();
+
+    await importDeepSeekCookies(client, cookieFilePath);
     await sleep();
 
     await waitForInputBox(client, 180000);
@@ -330,6 +424,13 @@ export async function analyzeWithDeepSeekWeb(options: DeepSeekWebOptions): Promi
     if (lastText) return lastText;
     throw new Error("DeepSeek web analysis timed out without a valid result.");
   } finally {
+    if (client) {
+      try {
+        await exportDeepSeekCookies(client, cookieFilePath);
+      } catch {
+        // Cookie export is best-effort; analysis result should not be masked by it.
+      }
+    }
     ws?.close();
     child?.kill();
     child = null;
