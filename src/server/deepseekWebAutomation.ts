@@ -285,12 +285,19 @@ function buildClickSendScript() {
   const xpathResult = clickTarget(xpathTarget, 'xpath');
   if (xpathResult) return xpathResult;
 
+  const deepSeekButtons = Array.from(
+    document.querySelectorAll('div[role="button"].ds-button.ds-button--primary.ds-button--circle')
+  ).filter(visible);
+  const deepSeekSendButton = deepSeekButtons[deepSeekButtons.length - 1];
+  const deepSeekButtonResult = clickTarget(deepSeekSendButton, 'deepseek-primary-circle');
+  if (deepSeekButtonResult) return deepSeekButtonResult;
+
   const candidates = Array.from(document.querySelectorAll('button,[role="button"],[aria-label],svg,path,div'));
   const sendTarget = candidates.find((el) => {
     const text = [el.innerText, el.title, el.ariaLabel, el.className, el.getAttribute?.('data-testid')]
       .filter(Boolean)
       .join(' ');
-    return visible(el) && /send|submit|arrow-up|\\u53d1\\u9001|\\u63d0\\u4ea4/i.test(text);
+    return visible(el) && /send|submit|arrow-up|ds-button--primary|ds-button--circle|\\u53d1\\u9001|\\u63d0\\u4ea4/i.test(text);
   });
   const sendResult = clickTarget(sendTarget, 'selector');
   if (sendResult) return sendResult;
