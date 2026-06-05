@@ -312,6 +312,40 @@ function buildClickSendScript() {
 `;
 }
 
+function buildFindDeepThinkingToggleScript() {
+  return `
+(() => {
+  const visible = (el) => {
+    if (!el || !(el instanceof Element)) return false;
+    const rect = el.getBoundingClientRect();
+    const style = window.getComputedStyle(el);
+    return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+  };
+  const getTargetRect = (target, source, alreadyEnabled = false) => {
+    if (!target || !visible(target)) return null;
+    if (alreadyEnabled) return { ok: true, alreadyEnabled: true, source };
+    target.scrollIntoView({ block: 'center', inline: 'center' });
+    const rect = target.getBoundingClientRect();
+    return {
+      ok: true,
+      alreadyEnabled: false,
+      source,
+      x: rect.left + rect.width / 2,
+      y: rect.top + rect.height / 2,
+      width: rect.width,
+      height: rect.height
+    };
+  };
+
+  const toggles = Array.from(document.querySelectorAll('div[tabindex][aria-pressed],div.ds-toggle-button'));
+  const target = toggles.find((el) => visible(el) && /\\u6df1\\u5ea6\\u601d\\u8003/.test(el.innerText || ''));
+  if (!target) return { ok: false, missing: true };
+  const pressed = target.getAttribute('aria-pressed') === 'true';
+  return getTargetRect(target, 'deep-thinking-toggle', pressed);
+})()
+`;
+}
+
 function buildExtractScript() {
   return `
 (() => {
@@ -432,6 +466,12 @@ export async function analyzeWithDeepSeekWeb(options: DeepSeekWebOptions): Promi
       throw new Error(fillResult?.error || "DeepSeek prompt fill failed.");
     }
     await sleep();
+
+    const deepThinkingToggle = await evaluate(client, buildFindDeepThinkingToggleScript());
+    if (deepThinkingToggle?.ok && !deepThinkingToggle.alreadyEnabled) {
+      await dispatchMouseClick(client, Number(deepThinkingToggle.x), Number(deepThinkingToggle.y));
+      await sleep();
+    }
 
     const previousResultText = String((await evaluate(client, buildExtractScript())) || "");
     const sendResult = await evaluate(client, buildClickSendScript());
