@@ -33,9 +33,15 @@ type CookieLike = {
 const DEEPSEEK_URL = "https://chat.deepseek.com/";
 const STEP_DELAY_MS = 2000;
 const SEND_BUTTON_XPATH = '//*[@id="root"]/div/div[2]/div[1]/div[1]/div[2]/div[2]/div[1]';
+const BROWSER_WIDTH = 1920;
+const BROWSER_HEIGHT = 1080;
 
 function sleep(ms = STEP_DELAY_MS) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function shouldShowDeepSeekBrowser() {
+  return process.env.ADB_FAST_TOOLS_DEEPSEEK_VISIBLE === "1";
 }
 
 function getDeepSeekSessionPaths() {
@@ -393,6 +399,24 @@ async function dispatchMouseClick(client: CdpClient, x: number, y: number) {
   });
 }
 
+async function configureBrowserViewport(client: CdpClient) {
+  await client.send("Emulation.setDeviceMetricsOverride", {
+    width: BROWSER_WIDTH,
+    height: BROWSER_HEIGHT,
+    deviceScaleFactor: 1,
+    mobile: false,
+  });
+  await client.send("Page.setViewport", {
+    viewport: {
+      x: 0,
+      y: 0,
+      width: BROWSER_WIDTH,
+      height: BROWSER_HEIGHT,
+      scale: 1,
+    },
+  }).catch(() => undefined);
+}
+
 async function importDeepSeekCookies(client: CdpClient, cookieFilePath: string) {
   const cookies = readCookieFile(cookieFilePath);
   if (cookies.length === 0) return 0;
@@ -427,19 +451,34 @@ export async function analyzeWithDeepSeekWeb(options: DeepSeekWebOptions): Promi
   const timeoutMs = options.timeoutMs ?? 300000;
   const port = await findAvailablePort();
   const { sessionRoot, profileDir, cookieFilePath } = getDeepSeekSessionPaths();
+  const showBrowser = shouldShowDeepSeekBrowser();
   fs.mkdirSync(sessionRoot, { recursive: true });
   fs.mkdirSync(profileDir, { recursive: true });
 
+  const browserArgs = [
+    `--remote-debugging-port=${port}`,
+    `--user-data-dir=${profileDir}`,
+    "--no-first-run",
+    "--no-default-browser-check",
+    `--window-size=${BROWSER_WIDTH},${BROWSER_HEIGHT}`,
+    DEEPSEEK_URL,
+  ];
+  if (showBrowser) {
+    browserArgs.splice(browserArgs.length - 1, 0, "--start-maximized");
+  } else {
+    browserArgs.splice(
+      browserArgs.length - 1,
+      0,
+      "--headless=new",
+      "--disable-gpu",
+      "--hide-scrollbars",
+    );
+  }
+
   let child: ChildProcess | null = spawn(
     browserPath,
-    [
-      `--remote-debugging-port=${port}`,
-      `--user-data-dir=${profileDir}`,
-      "--no-first-run",
-      "--no-default-browser-check",
-      DEEPSEEK_URL,
-    ],
-    { stdio: "ignore", windowsHide: false }
+    browserArgs,
+    { stdio: "ignore", windowsHide: true }
   );
 
   let ws: WebSocket | null = null;
@@ -452,6 +491,7 @@ export async function analyzeWithDeepSeekWeb(options: DeepSeekWebOptions): Promi
     client = new CdpClient(ws);
     await client.send("Runtime.enable");
     await client.send("Page.enable");
+    await configureBrowserViewport(client);
     await client.send("Page.bringToFront");
     await sleep();
 
