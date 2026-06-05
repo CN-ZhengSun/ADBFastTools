@@ -1,6 +1,7 @@
 ﻿import { spawn } from "child_process";
 import fs from "fs";
 import path from "path";
+import { fileURLToPath } from "url";
 import type { Express } from "express";
 import { AdbShellManager } from "../adbShellManager.js";
 import { analyzeWithDeepSeekWeb } from "../deepseekWebAutomation.js";
@@ -109,13 +110,32 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
 
+function getLocalModelSearchRoots() {
+  const routeDir = path.dirname(fileURLToPath(import.meta.url));
+  const processWithResources = process as NodeJS.Process & { resourcesPath?: string };
+  const roots = [
+    process.cwd(),
+    path.resolve(routeDir, "../../.."),
+    path.resolve(routeDir, "../../../.."),
+    processWithResources.resourcesPath
+      ? path.join(processWithResources.resourcesPath, "app")
+      : "",
+    path.join(path.dirname(process.execPath || ""), "resources", "app"),
+  ].filter(Boolean);
+
+  return Array.from(new Set(roots.map((root) => path.resolve(root))));
+}
+
 function findLocalModelFile() {
-  const candidates = [
-    path.join(process.cwd(), "AIModles", "modles.md"),
-    path.join(process.cwd(), "AIModels", "models.md"),
-    path.join(process.cwd(), "AIModels", "modles.md"),
-    path.join(process.cwd(), "AIModles", "models.md"),
+  const names = [
+    path.join("AIModles", "modles.md"),
+    path.join("AIModels", "models.md"),
+    path.join("AIModels", "modles.md"),
+    path.join("AIModles", "models.md"),
   ];
+  const candidates = getLocalModelSearchRoots().flatMap((root) =>
+    names.map((name) => path.join(root, name))
+  );
   return candidates.find((candidate) => fs.existsSync(candidate)) || null;
 }
 
