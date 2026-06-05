@@ -266,13 +266,18 @@ function buildClickSendScript() {
     const style = window.getComputedStyle(el);
     return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
   };
-  const clickTarget = (target, source) => {
+  const getTargetRect = (target, source) => {
     if (!target || !visible(target)) return null;
     target.scrollIntoView({ block: 'center', inline: 'center' });
-    target.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
-    target.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
-    target.click();
-    return { ok: true, source };
+    const rect = target.getBoundingClientRect();
+    return {
+      ok: true,
+      source,
+      x: rect.left + rect.width / 2,
+      y: rect.top + rect.height / 2,
+      width: rect.width,
+      height: rect.height
+    };
   };
 
   const xpathTarget = document.evaluate(
@@ -282,14 +287,14 @@ function buildClickSendScript() {
     XPathResult.FIRST_ORDERED_NODE_TYPE,
     null
   ).singleNodeValue;
-  const xpathResult = clickTarget(xpathTarget, 'xpath');
+  const xpathResult = getTargetRect(xpathTarget, 'xpath');
   if (xpathResult) return xpathResult;
 
   const deepSeekButtons = Array.from(
     document.querySelectorAll('div[role="button"].ds-button.ds-button--primary.ds-button--circle')
   ).filter(visible);
   const deepSeekSendButton = deepSeekButtons[deepSeekButtons.length - 1];
-  const deepSeekButtonResult = clickTarget(deepSeekSendButton, 'deepseek-primary-circle');
+  const deepSeekButtonResult = getTargetRect(deepSeekSendButton, 'deepseek-primary-circle');
   if (deepSeekButtonResult) return deepSeekButtonResult;
 
   const candidates = Array.from(document.querySelectorAll('button,[role="button"],[aria-label],svg,path,div'));
@@ -299,7 +304,7 @@ function buildClickSendScript() {
       .join(' ');
     return visible(el) && /send|submit|arrow-up|ds-button--primary|ds-button--circle|\\u53d1\\u9001|\\u63d0\\u4ea4/i.test(text);
   });
-  const sendResult = clickTarget(sendTarget, 'selector');
+  const sendResult = getTargetRect(sendTarget, 'selector');
   if (sendResult) return sendResult;
 
   return { ok: false, error: 'DeepSeek send button was not found. XPath target is missing or hidden.' };
@@ -327,6 +332,31 @@ async function waitForInputBox(client: CdpClient, timeoutMs: number) {
     await sleep();
   }
   throw new Error("DeepSeek input box was not found within 180 seconds. Please sign in on the opened page and retry.");
+}
+
+async function dispatchMouseClick(client: CdpClient, x: number, y: number) {
+  await client.send("Input.dispatchMouseEvent", {
+    type: "mouseMoved",
+    x,
+    y,
+    button: "none",
+  });
+  await sleep(200);
+  await client.send("Input.dispatchMouseEvent", {
+    type: "mousePressed",
+    x,
+    y,
+    button: "left",
+    clickCount: 1,
+  });
+  await sleep(200);
+  await client.send("Input.dispatchMouseEvent", {
+    type: "mouseReleased",
+    x,
+    y,
+    button: "left",
+    clickCount: 1,
+  });
 }
 
 async function importDeepSeekCookies(client: CdpClient, cookieFilePath: string) {
@@ -403,10 +433,12 @@ export async function analyzeWithDeepSeekWeb(options: DeepSeekWebOptions): Promi
     }
     await sleep();
 
+    const previousResultText = String((await evaluate(client, buildExtractScript())) || "");
     const sendResult = await evaluate(client, buildClickSendScript());
     if (!sendResult?.ok) {
       throw new Error(sendResult?.error || "DeepSeek submit failed.");
     }
+    await dispatchMouseClick(client, Number(sendResult.x), Number(sendResult.y));
     await sleep();
 
     const startedAt = Date.now();
@@ -414,7 +446,7 @@ export async function analyzeWithDeepSeekWeb(options: DeepSeekWebOptions): Promi
     let stableSince = 0;
     while (Date.now() - startedAt < timeoutMs) {
       const text = String((await evaluate(client, buildExtractScript())) || "");
-      if (text.length > 0) {
+      if (text.length > 0 && text !== previousResultText) {
         if (text === lastText) {
           stableSince += 1;
         } else {

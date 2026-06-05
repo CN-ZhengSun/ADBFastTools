@@ -833,7 +833,7 @@ export function DebugTab({
                   </div>
                 </div>
               )}
-              {aiEnabled && (
+              {(aiEnabled || aiConclusion || isAiAnalyzing || isMonitorProcessing) && (
                 <div className="bg-zinc-950 border border-zinc-800 rounded-lg p-3 space-y-2">
                   <div className="text-xs text-zinc-500">大模型分析结果</div>
                   {isAiAnalyzing ? (
