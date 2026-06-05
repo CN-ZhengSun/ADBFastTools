@@ -391,6 +391,7 @@ export function DebugTab({
   const [monitorStatus, setMonitorStatus] = useState('');
   const [monitorStartedAt, setMonitorStartedAt] = useState<number | null>(null);
   const [monitorElapsed, setMonitorElapsed] = useState(0);
+  const [isMonitorProcessing, setIsMonitorProcessing] = useState(false);
   const notifiedIssueIdsRef = useRef<Set<string>>(new Set());
 
   const toPlainAiText = (raw: string) => {
@@ -646,8 +647,11 @@ export function DebugTab({
 
   const runStartupMonitor = async () => {
     if (isMonitoring) {
-      setMonitorStatus('正在停止采集，等待已采集日志分析...');
-      addLog('启动自监测: 已发送停止采集请求，等待后端处理已采集日志...');
+      setIsMonitoring(false);
+      setIsMonitorProcessing(true);
+      setMonitorStartedAt(null);
+      setMonitorStatus('已停止采集，正在处理已采集日志...');
+      addLog('启动自监测: 已停止采集，正在处理已采集日志...');
       try {
         await stopStartupMonitor();
       } catch (e: any) {
@@ -680,6 +684,7 @@ export function DebugTab({
         durationSeconds,
       });
       setMonitorStatus('采集结束，DeepSeek 网页分析完成。');
+      setIsMonitorProcessing(false);
       setAiConclusion(toPlainAiText(result.conclusion || ''));
       setLocalErrorCount(result.issueCount || 0);
       setLocalRiskLevel((result.issueCount || 0) > 0 ? '低' : '无');
@@ -697,6 +702,7 @@ export function DebugTab({
       addLog(`启动自监测失败: ${e.message}`);
     } finally {
       setIsMonitoring(false);
+      setIsMonitorProcessing(false);
       setMonitorStartedAt(null);
     }
   };
@@ -792,8 +798,9 @@ export function DebugTab({
                   onClick={runStartupMonitor}
                   variant={isMonitoring ? 'danger' : 'primary'}
                   className="flex-1"
+                  disabled={isMonitorProcessing}
                 >
-                  {isMonitoring ? '停止自监测' : '启动自监测'}
+                  {isMonitoring ? '停止自监测' : isMonitorProcessing ? '处理中...' : '启动自监测'}
                 </Button>
               </div>
               {monitorStatus && (

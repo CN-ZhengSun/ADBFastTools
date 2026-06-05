@@ -421,7 +421,7 @@ export async function analyzeWithDeepSeekWeb(options: DeepSeekWebOptions): Promi
           stableSince = 0;
           lastText = text;
         }
-        if (stableSince >= 5 && /\\u4e09\\u3001\\u5efa\\u8bae\\u52a8\\u4f5c/.test(text)) {
+        if (stableSince >= 3 && text.includes("\u4e09\u3001\u5efa\u8bae\u52a8\u4f5c")) {
           return text;
         }
       }
