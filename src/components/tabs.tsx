@@ -7,7 +7,7 @@ import { ExecuteCommandFn, AddLogFn, StartStreamFn } from '../types/adb';
 import { useScreenStream } from '../hooks/useScreenStream';
 import { useDeviceInput } from '../hooks/useDeviceInput';
 import { analyzeLogs, LogAnalysisReport } from '../utils/logAnalysis';
-import { analyzeLogsWithAi, runDeepSeekStartupMonitor, stopStartupMonitor } from '../services/adbApi';
+import { analyzeLogsWithAi, importLocalModelConfigs, runDeepSeekStartupMonitor, stopStartupMonitor } from '../services/adbApi';
 import { AiModelConfig } from '../types/ai';
 
 export function ScreenMirror({ selectedDevice, isCasting, bitrate, addLog, showToast }: { selectedDevice: string; isCasting: boolean; bitrate: string; addLog: AddLogFn; showToast: (msg: string) => void }) {
@@ -1058,6 +1058,8 @@ export function ModelTab({
   const [modelName, setModelName] = useState('');
   const [apiKey, setApiKey] = useState('');
   const [baseUrl, setBaseUrl] = useState('https://api.openai.com/v1');
+  const [importStatus, setImportStatus] = useState('');
+  const [isImportingModels, setIsImportingModels] = useState(false);
 
   const addModel = () => {
     const trimmedName = modelName.trim();
@@ -1081,6 +1083,49 @@ export function ModelTab({
     setModelConfigs(modelConfigs.filter((m) => m.id !== id));
   };
 
+  const importLocalModels = async () => {
+    setIsImportingModels(true);
+    setImportStatus('正在读取 AIModles/modles.md...');
+    try {
+      const res = await importLocalModelConfigs();
+      const imported = res.models || [];
+      if (imported.length === 0) {
+        setImportStatus(`未识别到有效模型数据${res.skippedBlocks ? `，已忽略 ${res.skippedBlocks} 个无效块` : ''}。`);
+        return;
+      }
+
+      const existingKeys = new Set(
+        modelConfigs.map((model) => `${model.modelName.trim().toLowerCase()}|${(model.baseUrl || '').trim().toLowerCase()}`)
+      );
+      const newModels: AiModelConfig[] = [];
+      for (const item of imported) {
+        const key = `${item.modelName.trim().toLowerCase()}|${item.baseUrl.trim().toLowerCase()}`;
+        if (existingKeys.has(key)) continue;
+        existingKeys.add(key);
+        newModels.push({
+          id: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+          modelName: item.modelName,
+          apiKey: item.apiKey,
+          baseUrl: item.baseUrl,
+        });
+      }
+
+      if (newModels.length > 0) {
+        setModelConfigs([...modelConfigs, ...newModels]);
+      }
+      setModelName('');
+      setApiKey('');
+      setBaseUrl('https://api.openai.com/v1');
+      setImportStatus(
+        `已从 ${res.sourcePath || 'AIModles/modles.md'} 识别 ${imported.length} 个模型，新增 ${newModels.length} 个。`
+      );
+    } catch (e: any) {
+      setImportStatus(`自动导入失败: ${e.message}`);
+    } finally {
+      setIsImportingModels(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <section className="bg-zinc-900/50 border border-zinc-800 rounded-xl p-5">
@@ -1089,7 +1134,17 @@ export function ModelTab({
           <Input label="模型名称" value={modelName} onChange={setModelName} placeholder="例如 gpt-4.1-mini" />
           <Input label="API Key" value={apiKey} onChange={setApiKey} placeholder="sk-..." />
           <Input label="Base URL" value={baseUrl} onChange={setBaseUrl} placeholder="例如 https://api.openai.com/v1" />
-          <Button onClick={addModel} variant="primary" className="w-full">保存模型</Button>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <Button onClick={addModel} variant="primary" className="w-full">保存模型</Button>
+            <Button onClick={importLocalModels} className="w-full" disabled={isImportingModels}>
+              {isImportingModels ? '导入中...' : '自动识别导入'}
+            </Button>
+          </div>
+          {importStatus && (
+            <div className="text-xs text-zinc-400 bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-2">
+              {importStatus}
+            </div>
+          )}
         </div>
       </section>
 

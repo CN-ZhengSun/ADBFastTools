@@ -48,3 +48,17 @@ export type StopStartupMonitorResponse = {
   stopped?: boolean;
   error?: string;
 };
+
+export type ImportedModelConfig = {
+  modelName: string;
+  apiKey: string;
+  baseUrl: string;
+};
+
+export type ImportLocalModelsResponse = {
+  success: boolean;
+  models?: ImportedModelConfig[];
+  sourcePath?: string;
+  skippedBlocks?: number;
+  error?: string;
+};

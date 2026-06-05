@@ -31,6 +31,12 @@ type StartupMonitorBody = {
   durationSeconds?: number;
 };
 
+type ImportedModelConfig = {
+  modelName: string;
+  apiKey: string;
+  baseUrl: string;
+};
+
 let activeStartupLogcat: { child: ReturnType<typeof spawn>; stop: () => void } | null = null;
 
 const SCREENSHOT_REDIRECT_RE =
@@ -101,6 +107,63 @@ function validateExecuteCommand(command: unknown): { ok: true; command: string }
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
+}
+
+function findLocalModelFile() {
+  const candidates = [
+    path.join(process.cwd(), "AIModles", "modles.md"),
+    path.join(process.cwd(), "AIModels", "models.md"),
+    path.join(process.cwd(), "AIModels", "modles.md"),
+    path.join(process.cwd(), "AIModles", "models.md"),
+  ];
+  return candidates.find((candidate) => fs.existsSync(candidate)) || null;
+}
+
+function isExampleModelLine(line: string) {
+  return /示例|例如|example|demo|your_|your-|placeholder|模型名称|api\s*key|base\s*url/i.test(
+    line
+  );
+}
+
+function isLikelyBaseUrl(line: string) {
+  return /^https?:\/\/\S+/i.test(line);
+}
+
+function parseLocalModelFile(rawText: string): {
+  models: ImportedModelConfig[];
+  skippedBlocks: number;
+} {
+  const lines = rawText
+    .replace(/\r/g, "")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith("#") && !line.startsWith(">"));
+
+  const models: ImportedModelConfig[] = [];
+  let skippedBlocks = 0;
+
+  for (let i = 0; i < lines.length; i += 3) {
+    const block = lines.slice(i, i + 3);
+    if (block.length < 3) {
+      skippedBlocks += 1;
+      continue;
+    }
+
+    const [modelName, apiKey, baseUrl] = block;
+    if (
+      !modelName ||
+      !apiKey ||
+      !isLikelyBaseUrl(baseUrl) ||
+      block.some(isExampleModelLine)
+    ) {
+      skippedBlocks += 1;
+      continue;
+    }
+
+    models.push({ modelName, apiKey, baseUrl });
+  }
+
+  return { models, skippedBlocks };
 }
 
 function isErrorLevelLogLine(line: string) {
@@ -663,6 +726,33 @@ export function registerAdbRoutes(app: Express, adbManager: AdbShellManager) {
     const { address } = req.body;
     const { stdout, stderr } = await adbManager.executeSafe(`disconnect ${address}`);
     res.json({ stdout, stderr });
+  });
+
+  app.post("/api/models/import-local", async (req, res) => {
+    try {
+      const sourcePath = findLocalModelFile();
+      if (!sourcePath) {
+        res.status(404).json({
+          success: false,
+          error: "未找到模型文件：AIModles/modles.md",
+        });
+        return;
+      }
+
+      const rawText = fs.readFileSync(sourcePath, "utf8");
+      const parsed = parseLocalModelFile(rawText);
+      res.json({
+        success: true,
+        models: parsed.models,
+        sourcePath,
+        skippedBlocks: parsed.skippedBlocks,
+      });
+    } catch (e: any) {
+      res.status(500).json({
+        success: false,
+        error: e?.message || "导入模型文件失败",
+      });
+    }
   });
 
   app.post("/api/startup-monitor/stop", (req, res) => {
