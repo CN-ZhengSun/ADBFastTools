@@ -42,6 +42,8 @@ let activeStartupLogcat: { child: ReturnType<typeof spawn>; stop: () => void } |
 
 const SCREENSHOT_REDIRECT_RE =
   /^exec-out\s+screencap\s+-p\s*>\s*(?:"([^"]+)"|'([^']+)'|(.+))$/i;
+const ADB_PULL_RE =
+  /^pull\s+(?:"([^"]+)"|'([^']+)'|(\S+))\s+(?:"([^"]+)"|'([^']+)'|(.+))$/i;
 
 function parseScreenshotRedirectPath(command: string): string | null {
   const match = command.trim().match(SCREENSHOT_REDIRECT_RE);
@@ -49,6 +51,18 @@ function parseScreenshotRedirectPath(command: string): string | null {
   const rawPath = (match[1] || match[2] || match[3] || "").trim();
   if (!rawPath) return null;
   return path.resolve(rawPath);
+}
+
+function ensurePullDestination(command: string): void {
+  const match = command.trim().match(ADB_PULL_RE);
+  if (!match) return;
+
+  const rawDest = (match[4] || match[5] || match[6] || "").trim();
+  if (!rawDest) return;
+
+  const normalizedDest = path.resolve(rawDest);
+  const targetDir = /[\\/]$/.test(rawDest) ? normalizedDest : path.dirname(normalizedDest);
+  fs.mkdirSync(targetDir, { recursive: true });
 }
 
 function runScreencapToFile(device: string | undefined, outputPath: string): Promise<void> {
@@ -555,6 +569,7 @@ export function registerAdbRoutes(app: Express, adbManager: AdbShellManager) {
     }
 
     try {
+      ensurePullDestination(validated.command);
       const { stdout, stderr } = await adbManager.executeSafe(validated.command, device);
       res.json({ success: true, stdout, stderr });
     } catch (e: any) {

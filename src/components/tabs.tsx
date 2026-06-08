@@ -896,16 +896,22 @@ export function UtilsTab({ executeCommand }: { executeCommand: ExecuteCommandFn 
     return `ADB_${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}_${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}.${ext}`;
   };
 
+  const joinLocalPath = (dir: string, fileName: string) => {
+    const normalizedDir = (dir.trim() || '.').replace(/[\\/]+$/, '');
+    const separator = normalizedDir.includes('\\') ? '\\' : '/';
+    return `${normalizedDir}${separator}${fileName}`;
+  };
+
   const handleRecordScreen = async () => {
     if (isRecording) return;
     setIsRecording(true);
-    const currentFileName = recordFileName.trim() || getTimestampFilename('mp4');
+    const rawFileName = recordFileName.trim() || getTimestampFilename('mp4');
+    const currentFileName = rawFileName.toLowerCase().endsWith('.mp4') ? rawFileName : `${rawFileName}.mp4`;
     const devicePath = `/sdcard/${currentFileName}`;
     const sizeParam = recordResolution.trim() ? `--size ${recordResolution.trim()}` : '';
     try {
       await executeCommand(`shell screenrecord ${sizeParam} --time-limit ${recordDuration} ${devicePath}`);
-      let dest = recordLocalPath.trim();
-      if (dest.endsWith('/') || dest.endsWith('\\')) dest += currentFileName;
+      const dest = joinLocalPath(recordLocalPath, currentFileName);
       await executeCommand(`pull "${devicePath}" "${dest}"`);
       await executeCommand(`shell rm "${devicePath}"`);
     } finally {
@@ -921,6 +927,18 @@ export function UtilsTab({ executeCommand }: { executeCommand: ExecuteCommandFn 
     await executeCommand(`exec-out screencap -p > "${destDir + finalFileName}"`);
   };
 
+  const formatBeijingTime = (timestamp: number) => {
+    const beijingDate = new Date(timestamp + 8 * 60 * 60 * 1000);
+    const year = beijingDate.getUTCFullYear();
+    const month = String(beijingDate.getUTCMonth() + 1).padStart(2, '0');
+    const day = String(beijingDate.getUTCDate()).padStart(2, '0');
+    const hour = String(beijingDate.getUTCHours()).padStart(2, '0');
+    const minute = String(beijingDate.getUTCMinutes()).padStart(2, '0');
+    const second = String(beijingDate.getUTCSeconds()).padStart(2, '0');
+    const milli = String(beijingDate.getUTCMilliseconds()).padStart(3, '0');
+    return `${year}-${month}-${day} ${hour}:${minute}:${second}.${milli}`;
+  };
+
   const handleConvertTimestamp = () => {
     const raw = timeInput.trim();
     setTimestampError('');
@@ -930,13 +948,24 @@ export function UtilsTab({ executeCommand }: { executeCommand: ExecuteCommandFn 
       return;
     }
 
+    if (/^\d{13}$/.test(raw)) {
+      const timestamp = Number(raw);
+      if (!Number.isSafeInteger(timestamp)) {
+        setTimestampOutput('');
+        setTimestampError('13 位时间戳超出有效范围。');
+        return;
+      }
+      setTimestampOutput(formatBeijingTime(timestamp));
+      return;
+    }
+
     const normalized = raw.replace('T', ' ');
     const match = normalized.match(
       /^(\d{4})-(\d{2})-(\d{2})(?:\s+(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?)?$/
     );
     if (!match) {
       setTimestampOutput('');
-      setTimestampError('时间格式错误，请输入：YYYY-MM-DD HH:mm:ss.SSS（毫秒可省略）');
+      setTimestampError('格式错误，请输入本地时间：YYYY-MM-DD HH:mm:ss.SSS，或输入 13 位时间戳。');
       return;
     }
 
@@ -1017,17 +1046,17 @@ export function UtilsTab({ executeCommand }: { executeCommand: ExecuteCommandFn 
           <div className="space-y-4">
             <div className="space-y-3">
               <Input
-                label="北京时间（可选，格式：YYYY-MM-DD HH:mm:ss.SSS）"
+                label="本地时间或 13 位时间戳"
                 value={timeInput}
                 onChange={setTimeInput}
-                placeholder="例如 2026-04-14 16:20:30.123"
+                placeholder="例如 2026-04-14 16:20:30.123 或 1786782030123"
               />
               <Button onClick={handleConvertTimestamp} variant="primary" className="w-full">
-                转换为 13 位时间戳
+                互相转换
               </Button>
               {timestampOutput && (
                 <div className="text-sm text-emerald-400 bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-2">
-                  时间戳: {timestampOutput}
+                  转换结果: {timestampOutput}
                 </div>
               )}
               {timestampError && (
@@ -1037,7 +1066,7 @@ export function UtilsTab({ executeCommand }: { executeCommand: ExecuteCommandFn 
               )}
               {!timeInput.trim() && !timestampError && (
                 <div className="text-xs text-zinc-500">
-                  说明：不输入时间时，默认使用当前北京时间（精确到毫秒）。
+                  说明：不输入时默认输出当前 13 位时间戳；输入 13 位时间戳时输出北京时间。
                 </div>
               )}
             </div>
