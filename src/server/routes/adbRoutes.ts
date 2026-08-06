@@ -1,10 +1,16 @@
 ﻿import { spawn } from "child_process";
 import fs from "fs";
+import os from "os";
 import path from "path";
 import { fileURLToPath } from "url";
 import type { Express } from "express";
 import { AdbShellManager } from "../adbShellManager.js";
 import { analyzeWithDeepSeekWeb } from "../deepseekWebAutomation.js";
+import {
+  isValidAdbConnectAddress,
+  isValidDeviceId,
+  isValidPackageName,
+} from "../security.js";
 
 type DeviceRow = {
   id: string;
@@ -39,11 +45,41 @@ type ImportedModelConfig = {
 };
 
 let activeStartupLogcat: { child: ReturnType<typeof spawn>; stop: () => void } | null = null;
+const activeScreenRecordings = new Map<
+  string,
+  {
+    child: ReturnType<typeof spawn>;
+    device?: string;
+    devicePath: string;
+    localPath: string;
+    fileName: string;
+    stderr: string;
+    stdout: string;
+    closed: boolean;
+    closePromise: Promise<void>;
+  }
+>();
 
 const SCREENSHOT_REDIRECT_RE =
   /^exec-out\s+screencap\s+-p\s*>\s*(?:"([^"]+)"|'([^']+)'|(.+))$/i;
 const ADB_PULL_RE =
   /^pull\s+(?:"([^"]+)"|'([^']+)'|(\S+))\s+(?:"([^"]+)"|'([^']+)'|(.+))$/i;
+const SAFE_FILE_NAME_RE = /^[^\\/\r\n\0;&|`<>$]{1,128}$/;
+const SAFE_LOCAL_DIR_RE = /^[^\r\n\0<>|`]{1,1024}$/;
+const SAFE_LOCAL_APK_PATH_RE = /^[^\r\n\0<>|`]{1,4096}$/;
+const DEFAULT_SCREENRECORD_RESOLUTION = "landscape-720";
+const DEFAULT_SCREENRECORD_BITRATE = "8000000";
+const SCREENRECORD_RESOLUTION_OPTIONS = new Set([
+  "portrait-720",
+  "portrait-1080",
+  "landscape-720",
+  "landscape-1080",
+  "720x1280",
+  "1080x1920",
+  "1280x720",
+  "1920x1080",
+  "default",
+]);
 
 function parseScreenshotRedirectPath(command: string): string | null {
   const match = command.trim().match(SCREENSHOT_REDIRECT_RE);
@@ -65,6 +101,264 @@ function ensurePullDestination(command: string): void {
   fs.mkdirSync(targetDir, { recursive: true });
 }
 
+function normalizeSafeLocalDir(value: unknown): string {
+  const raw = typeof value === "string" && value.trim() ? value.trim() : ".";
+  if (!SAFE_LOCAL_DIR_RE.test(raw)) {
+    throw new Error("保存路径包含非法字符");
+  }
+  const resolved = path.resolve(raw);
+  fs.mkdirSync(resolved, { recursive: true });
+  return resolved;
+}
+
+function buildAdbArgs(device: string | undefined, args: string[]) {
+  const result: string[] = [];
+  if (device && device !== "all") {
+    result.push("-s", device);
+  }
+  result.push(...args);
+  return result;
+}
+
+function shellEscapeForAdb(value: string) {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+function runAdbStrict(
+  device: string | undefined,
+  args: string[],
+  options: { timeoutMs?: number } = {}
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn("adb", buildAdbArgs(device, args), { shell: false });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const timeout = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill();
+      reject(new Error(`adb 命令超时: ${args.join(" ")}`));
+    }, options.timeoutMs ?? 30000);
+
+    child.stdout.on("data", (data: Buffer) => {
+      stdout += data.toString();
+    });
+    child.stderr.on("data", (data: Buffer) => {
+      stderr += data.toString();
+    });
+    child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      reject(err);
+    });
+    child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      if (code !== 0) {
+        reject(new Error(stderr || stdout || `adb 退出码 ${code}: ${args.join(" ")}`));
+        return;
+      }
+      resolve({ stdout, stderr });
+    });
+  });
+}
+
+function runLocalTool(
+  command: string,
+  args: string[],
+  options: { timeoutMs?: number } = {}
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { shell: false });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const timeout = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill();
+      reject(new Error(`${command} 执行超时`));
+    }, options.timeoutMs ?? 30000);
+
+    child.stdout.on("data", (data: Buffer) => {
+      stdout += data.toString();
+    });
+    child.stderr.on("data", (data: Buffer) => {
+      stderr += data.toString();
+    });
+    child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      reject(err);
+    });
+    child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      if (code !== 0) {
+        reject(new Error(stderr || stdout || `${command} 退出码 ${code}`));
+        return;
+      }
+      resolve({ stdout, stderr });
+    });
+  });
+}
+
+async function analyzeApkPackageName(apkPath: string) {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "adbtools-apk-"));
+  const tempApkPath = path.join(tempDir, "app.apk");
+  try {
+    fs.copyFileSync(apkPath, tempApkPath);
+    const { stdout } = await runLocalTool("aapt", ["dump", "badging", tempApkPath], { timeoutMs: 30000 }).catch((err) => {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+        throw new Error("未找到 aapt，请确认 Android SDK build-tools 已安装并加入 PATH。");
+      }
+      throw err;
+    });
+    const match = stdout.match(/package:\s+name='([^']+)'/);
+    const packageName = match?.[1]?.trim() || "";
+    if (!packageName || !isValidPackageName(packageName)) {
+      throw new Error("未能从 APK 中解析出合法包名。");
+    }
+    return packageName;
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+}
+
+function waitForRecordingStarted(recording: { closed: boolean; stderr: string; closePromise: Promise<void> }) {
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      if (!recording.closed) {
+        resolve();
+        return;
+      }
+      reject(new Error(recording.stderr || "录屏进程已提前退出"));
+    }, 800);
+    recording.closePromise.then(() => {
+      if (!recording.closed) return;
+      clearTimeout(timer);
+      reject(new Error(recording.stderr || "录屏进程已提前退出"));
+    });
+  });
+}
+
+function delay(ms: number) {
+  return new Promise<void>((resolve) => setTimeout(resolve, ms));
+}
+
+function roundToEven(value: number) {
+  return Math.max(2, Math.round(value / 2) * 2);
+}
+
+function getFallbackScreenrecordSize(preset: string) {
+  switch (preset) {
+    case "portrait-720":
+      return "720x1280";
+    case "portrait-1080":
+      return "1080x1920";
+    case "landscape-1080":
+      return "1920x1080";
+    case "landscape-720":
+    default:
+      return "1280x720";
+  }
+}
+
+async function getDeviceScreenSize(device: string | undefined) {
+  const { stdout } = await runAdbStrict(device, ["shell", "wm", "size"], { timeoutMs: 10000 });
+  const matches = [...stdout.matchAll(/(?:Physical|Override) size:\s*(\d+)x(\d+)/g)];
+  const match = matches[matches.length - 1];
+  if (!match) {
+    throw new Error("无法读取设备屏幕尺寸");
+  }
+  const width = Number(match[1]);
+  const height = Number(match[2]);
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    throw new Error("设备屏幕尺寸非法");
+  }
+  return { width, height };
+}
+
+async function resolveScreenrecordSize(device: string | undefined, resolution: string) {
+  if (resolution === "default") return null;
+  if (/^\d+x\d+$/.test(resolution)) return resolution;
+
+  const targetShortSide = resolution.endsWith("1080") ? 1080 : 720;
+  try {
+    const { width, height } = await getDeviceScreenSize(device);
+    const shortSide = Math.min(width, height);
+    const longSide = Math.max(width, height);
+    const scaledShortSide = Math.min(targetShortSide, shortSide);
+    const scaledLongSide = roundToEven((longSide * scaledShortSide) / shortSide);
+    const evenShortSide = roundToEven(scaledShortSide);
+    return resolution.startsWith("portrait")
+      ? `${evenShortSide}x${scaledLongSide}`
+      : `${scaledLongSide}x${evenShortSide}`;
+  } catch {
+    return getFallbackScreenrecordSize(resolution);
+  }
+}
+
+async function listScreenrecordPids(device: string | undefined) {
+  const command = "pidof screenrecord 2>/dev/null || ps -A | awk '/[s]creenrecord/ {print $2}'";
+  const { stdout } = await runAdbStrict(device, ["shell", "sh", "-c", command], { timeoutMs: 8000 }).catch(() => ({
+    stdout: "",
+    stderr: "",
+  }));
+  return stdout
+    .trim()
+    .split(/\s+/)
+    .filter((item) => /^\d+$/.test(item));
+}
+
+async function waitForDeviceScreenrecordExit(device: string | undefined, timeoutMs = 10000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const pids = await listScreenrecordPids(device);
+    if (pids.length === 0) return true;
+    await delay(500);
+  }
+  return false;
+}
+
+async function stopDeviceScreenrecord(device: string | undefined) {
+  const stopCommands = [
+    "pids=$(pidof screenrecord 2>/dev/null || ps -A | awk '/[s]creenrecord/ {print $2}'); for p in $pids; do kill -2 $p 2>/dev/null || kill -INT $p 2>/dev/null; done; exit 0",
+    "pkill -2 screenrecord 2>/dev/null || toybox pkill -2 screenrecord 2>/dev/null || killall -2 screenrecord 2>/dev/null || true",
+  ];
+  for (const command of stopCommands) {
+    await runAdbStrict(device, ["shell", "sh", "-c", command], { timeoutMs: 10000 }).catch(() => ({
+      stdout: "",
+      stderr: "",
+    }));
+    if (await waitForDeviceScreenrecordExit(device, 3000)) return true;
+  }
+  return waitForDeviceScreenrecordExit(device, 10000);
+}
+
+async function cleanupFailedRecording(recording: {
+  child: ReturnType<typeof spawn>;
+  device?: string;
+  devicePath: string;
+}) {
+  try {
+    if (!recording.child.killed) {
+      recording.child.kill();
+    }
+  } catch {
+    // Ignore cleanup failures.
+  }
+  await stopDeviceScreenrecord(recording.device).catch(() => undefined);
+  await runAdbStrict(recording.device, ["shell", "rm", recording.devicePath], {
+    timeoutMs: 10000,
+  }).catch(() => undefined);
+}
+
 function runScreencapToFile(device: string | undefined, outputPath: string): Promise<void> {
   return new Promise((resolve, reject) => {
     const args: string[] = [];
@@ -84,12 +378,12 @@ function runScreencapToFile(device: string | undefined, outputPath: string): Pro
     child.on("error", (err) => reject(err));
     child.on("close", (code) => {
       if (code !== 0) {
-        reject(new Error(stderr || `adb 杩涚▼閫€鍑猴紝閫€鍑虹爜 ${code}`));
+        reject(new Error(stderr || `adb 进程退出，退出码 ${code}`));
         return;
       }
       const buffer = Buffer.concat(chunks);
       if (buffer.length === 0) {
-        reject(new Error("鎴浘杈撳嚭涓虹┖"));
+        reject(new Error("截图输出为空"));
         return;
       }
       fs.mkdirSync(path.dirname(outputPath), { recursive: true });
@@ -113,11 +407,52 @@ function validateExecuteCommand(command: unknown): { ok: true; command: string }
   if (/[\r\n]/.test(normalized)) {
     return { ok: false, error: "不允许多行命令" };
   }
+  if (/[\u0000-\u001f\u007f]/.test(normalized)) {
+    return { ok: false, error: "命令包含非法控制字符" };
+  }
   const isScreenshotRedirect = Boolean(parseScreenshotRedirectPath(normalized));
   if (!isScreenshotRedirect && /[<>|]/.test(normalized)) {
     return { ok: false, error: "execute 接口不支持 shell 重定向或管道符" };
   }
   return { ok: true, command: normalized };
+}
+
+function validatePositiveIntegerText(
+  value: unknown,
+  fallback: string,
+  min: number,
+  max: number
+) {
+  const raw = typeof value === "string" ? value.trim() : fallback;
+  if (!/^\d+$/.test(raw)) return fallback;
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed)) return fallback;
+  return String(Math.min(Math.max(parsed, min), max));
+}
+
+function validatePublicApiBaseUrl(value: string) {
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== "https:") {
+      return { ok: false as const, error: "Base URL 必须使用 HTTPS" };
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === "localhost" ||
+      host.endsWith(".localhost") ||
+      host === "::1" ||
+      host.startsWith("127.") ||
+      host.startsWith("10.") ||
+      host.startsWith("192.168.") ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
+      /^169\.254\./.test(host)
+    ) {
+      return { ok: false as const, error: "Base URL 不允许指向本机或内网地址" };
+    }
+    return { ok: true as const };
+  } catch {
+    return { ok: false as const, error: "Base URL 格式非法" };
+  }
 }
 
 function isNonEmptyString(value: unknown): value is string {
@@ -546,6 +881,10 @@ export function registerAdbRoutes(app: Express, adbManager: AdbShellManager) {
   });
   app.post("/api/execute", async (req, res) => {
     const { command, device } = req.body ?? {};
+    if (!isValidDeviceId(device)) {
+      res.status(400).json({ success: false, error: "设备 ID 非法" });
+      return;
+    }
     const validated = validateExecuteCommand(command);
     if (!validated.ok) {
       const message = (validated as { ok: false; error: string }).error;
@@ -570,15 +909,187 @@ export function registerAdbRoutes(app: Express, adbManager: AdbShellManager) {
 
     try {
       ensurePullDestination(validated.command);
-      const { stdout, stderr } = await adbManager.executeSafe(validated.command, device);
+      const { stdout, stderr } = await adbManager.executeSafe(validated.command, device, {
+        timeoutMs: 120000,
+        maxOutputBytes: 16 * 1024 * 1024,
+      });
       res.json({ success: true, stdout, stderr });
     } catch (e: any) {
-      res.status(500).json({ success: false, error: e.message || "鍛戒护鎵ц澶辫触" });
+      res.status(500).json({ success: false, error: e.message || "命令执行失败" });
+    }
+  });
+
+  app.post("/api/apk/package-name", async (req, res) => {
+    const apkPath = typeof req.body?.apkPath === "string" ? req.body.apkPath.trim() : "";
+    if (!apkPath || !SAFE_LOCAL_APK_PATH_RE.test(apkPath)) {
+      res.status(400).json({ success: false, error: "APK 路径非法" });
+      return;
+    }
+    const resolvedApkPath = path.resolve(apkPath);
+    if (!resolvedApkPath.toLowerCase().endsWith(".apk")) {
+      res.status(400).json({ success: false, error: "请选择 .apk 文件" });
+      return;
+    }
+    const stat = fs.existsSync(resolvedApkPath) ? fs.statSync(resolvedApkPath) : null;
+    if (!stat || !stat.isFile()) {
+      res.status(404).json({ success: false, error: "APK 文件不存在" });
+      return;
+    }
+
+    try {
+      const packageName = await analyzeApkPackageName(resolvedApkPath);
+      res.json({ success: true, packageName });
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: e?.message || "分析 APK 包名失败" });
+    }
+  });
+
+  app.post("/api/screenrecord-file/start", async (req, res) => {
+    const { device, fileName, localDir, resolution } = req.body ?? {};
+    if (!isValidDeviceId(device)) {
+      res.status(400).json({ success: false, error: "设备 ID 非法" });
+      return;
+    }
+    if (typeof fileName !== "string" || !SAFE_FILE_NAME_RE.test(fileName)) {
+      res.status(400).json({ success: false, error: "录屏文件名非法" });
+      return;
+    }
+    const finalFileName = fileName.toLowerCase().endsWith(".mp4") ? fileName : `${fileName}.mp4`;
+    if (!SAFE_FILE_NAME_RE.test(finalFileName)) {
+      res.status(400).json({ success: false, error: "录屏文件名非法" });
+      return;
+    }
+    const selectedResolution = typeof resolution === "string" ? resolution : DEFAULT_SCREENRECORD_RESOLUTION;
+    if (!SCREENRECORD_RESOLUTION_OPTIONS.has(selectedResolution)) {
+      res.status(400).json({ success: false, error: "录屏分辨率非法" });
+      return;
+    }
+    try {
+      const targetDevice = typeof device === "string" ? device : undefined;
+      const existing = Array.from(activeScreenRecordings.values()).find(
+        (item) => (item.device || "all") === (targetDevice || "all")
+      );
+      if (existing) {
+        res.status(409).json({ success: false, error: "当前设备已有录屏任务正在运行" });
+        return;
+      }
+
+      const outputDir = normalizeSafeLocalDir(localDir);
+      const localPath = path.join(outputDir, finalFileName);
+      fs.rmSync(localPath, { force: true });
+      const devicePath = `/sdcard/${finalFileName}`;
+      const resolvedSize = await resolveScreenrecordSize(targetDevice, selectedResolution);
+      const screenrecordArgs = ["shell", "screenrecord", "--bit-rate", DEFAULT_SCREENRECORD_BITRATE];
+      if (resolvedSize) {
+        screenrecordArgs.push("--size", resolvedSize);
+      }
+      screenrecordArgs.push(devicePath);
+      const args = buildAdbArgs(targetDevice, screenrecordArgs);
+
+      const child = spawn("adb", args, { shell: false });
+      const sessionId = `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+      const recording = {
+        child,
+        device: targetDevice,
+        devicePath,
+        localPath,
+        fileName: finalFileName,
+        stderr: "",
+        stdout: "",
+        closed: false,
+        closePromise: Promise.resolve(),
+      };
+      recording.closePromise = new Promise<void>((resolve) => {
+        child.stdout.on("data", (data: Buffer) => {
+          recording.stdout += data.toString();
+        });
+        child.stderr.on("data", (data: Buffer) => {
+          recording.stderr += data.toString();
+        });
+        child.on("error", (err) => {
+          recording.stderr += err.message;
+          recording.closed = true;
+          resolve();
+        });
+        child.on("close", () => {
+          recording.closed = true;
+          resolve();
+        });
+      });
+      activeScreenRecordings.set(sessionId, recording);
+      await waitForRecordingStarted(recording).catch(async (err) => {
+        activeScreenRecordings.delete(sessionId);
+        await cleanupFailedRecording(recording);
+        throw new Error(recording.stderr || err.message || "录屏进程启动失败");
+      });
+
+      res.json({
+        success: true,
+        sessionId,
+        fileName: finalFileName,
+        devicePath,
+        localPath,
+        resolution: selectedResolution,
+        resolvedSize: resolvedSize || undefined,
+      });
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: e?.message || "启动录屏失败" });
+    }
+  });
+
+  app.post("/api/screenrecord-file/stop", async (req, res) => {
+    const sessionId = typeof req.body?.sessionId === "string" ? req.body.sessionId : "";
+    const recording = activeScreenRecordings.get(sessionId);
+    if (!recording) {
+      res.status(404).json({ success: false, error: "未找到正在运行的录屏任务" });
+      return;
+    }
+
+    try {
+      const deviceStopped = await stopDeviceScreenrecord(recording.device);
+      if (!deviceStopped) {
+        throw new Error("录屏停止超时，设备端 screenrecord 仍在运行，请稍后重试停止。");
+      }
+      const childClosed = await Promise.race([
+        recording.closePromise.then(() => true),
+        new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 3000)),
+      ]);
+      if (!childClosed) {
+        recording.child.kill();
+        await delay(500);
+      }
+
+      const pullRes = await runAdbStrict(
+        recording.device,
+        ["pull", recording.devicePath, recording.localPath],
+        { timeoutMs: 120000 }
+      );
+      const localStat = fs.existsSync(recording.localPath) ? fs.statSync(recording.localPath) : null;
+      if (!localStat || localStat.size === 0) {
+        throw new Error(`录屏文件拉取失败，本地文件不存在或为空: ${recording.localPath}`);
+      }
+      await runAdbStrict(recording.device, ["shell", "rm", recording.devicePath], {
+        timeoutMs: 30000,
+      }).catch(() => ({ stdout: "", stderr: "" }));
+      activeScreenRecordings.delete(sessionId);
+
+      res.json({
+        success: true,
+        localPath: recording.localPath,
+        stdout: pullRes.stdout,
+        stderr: `${recording.stderr || ""}${pullRes.stderr || ""}`,
+      });
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: e?.message || "停止录屏失败" });
     }
   });
 
   app.get("/api/screencap", (req, res) => {
     const device = req.query.device as string;
+    if (!isValidDeviceId(device)) {
+      res.status(400).send("设备 ID 非法");
+      return;
+    }
 
     res.setHeader("Content-Type", "image/png");
 
@@ -602,7 +1113,11 @@ export function registerAdbRoutes(app: Express, adbManager: AdbShellManager) {
 
   app.get("/api/screenrecord", (req, res) => {
     const device = req.query.device as string;
-    const bitrate = (req.query.bitrate as string) || "2000000";
+    if (!isValidDeviceId(device)) {
+      res.status(400).send("设备 ID 非法");
+      return;
+    }
+    const bitrate = validatePositiveIntegerText(req.query.bitrate, "2000000", 250000, 12000000);
 
     res.setHeader("Content-Type", "application/octet-stream");
     res.setHeader("Cache-Control", "no-cache");
@@ -637,6 +1152,15 @@ export function registerAdbRoutes(app: Express, adbManager: AdbShellManager) {
     const device = req.query.device as string;
     const filtersStr = req.query.filters as string;
 
+    if (!isValidDeviceId(device)) {
+      res.status(400).json({ success: false, error: "设备 ID 非法" });
+      return;
+    }
+    if (typeof command !== "string" || !/^logcat(?:\s+[-\w.:*]+)*$/.test(command.trim())) {
+      res.status(400).json({ success: false, error: "实时流仅支持 logcat 命令" });
+      return;
+    }
+
     let filters: string[] = [];
     if (filtersStr) {
       try {
@@ -660,7 +1184,7 @@ export function registerAdbRoutes(app: Express, adbManager: AdbShellManager) {
       args.push("-s", device);
     }
 
-    const cmdArgs = command.split(" ").filter((arg) => arg.trim() !== "");
+    const cmdArgs = command.trim().split(/\s+/).filter((arg) => arg.trim() !== "");
     args.push(...cmdArgs);
 
     console.log(`[Stream] Executing: adb ${args.join(" ")}`);
@@ -753,14 +1277,30 @@ export function registerAdbRoutes(app: Express, adbManager: AdbShellManager) {
 
   app.post("/api/connect", async (req, res) => {
     const { address } = req.body;
-    const { stdout, stderr } = await adbManager.executeSafe(`connect ${address}`);
-    res.json({ stdout, stderr });
+    if (!isValidAdbConnectAddress(address)) {
+      res.status(400).json({ success: false, error: "连接地址非法，请使用 host:port" });
+      return;
+    }
+    try {
+      const { stdout, stderr } = await adbManager.executeSafe(`connect ${address.trim()}`);
+      res.json({ success: true, stdout, stderr });
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: e?.message || "连接失败" });
+    }
   });
 
   app.post("/api/disconnect", async (req, res) => {
     const { address } = req.body;
-    const { stdout, stderr } = await adbManager.executeSafe(`disconnect ${address}`);
-    res.json({ stdout, stderr });
+    if (!isValidAdbConnectAddress(address)) {
+      res.status(400).json({ success: false, error: "断开地址非法，请使用 host:port" });
+      return;
+    }
+    try {
+      const { stdout, stderr } = await adbManager.executeSafe(`disconnect ${address.trim()}`);
+      res.json({ success: true, stdout, stderr });
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: e?.message || "断开失败" });
+    }
   });
 
   app.post("/api/models/import-local", async (req, res) => {
@@ -810,6 +1350,14 @@ export function registerAdbRoutes(app: Express, adbManager: AdbShellManager) {
 
     if (!isNonEmptyString(packageName)) {
       res.status(400).json({ success: false, error: "请先输入待监测包名" });
+      return;
+    }
+    if (!isValidPackageName(packageName)) {
+      res.status(400).json({ success: false, error: "包名格式非法" });
+      return;
+    }
+    if (!isValidDeviceId(device)) {
+      res.status(400).json({ success: false, error: "设备 ID 非法" });
       return;
     }
 
@@ -901,6 +1449,15 @@ export function registerAdbRoutes(app: Express, adbManager: AdbShellManager) {
     }
     if (!isNonEmptyString(model)) {
       res.status(400).json({ success: false, error: "模型名称不能为空" });
+      return;
+    }
+    if (packageName && !isValidPackageName(packageName)) {
+      res.status(400).json({ success: false, error: "包名格式非法" });
+      return;
+    }
+    const baseUrlValidation = validatePublicApiBaseUrl(apiBase);
+    if (!baseUrlValidation.ok) {
+      res.status(400).json({ success: false, error: baseUrlValidation.error });
       return;
     }
     try {

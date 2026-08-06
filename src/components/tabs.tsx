@@ -7,8 +7,133 @@ import { ExecuteCommandFn, AddLogFn, StartStreamFn } from '../types/adb';
 import { useScreenStream } from '../hooks/useScreenStream';
 import { useDeviceInput } from '../hooks/useDeviceInput';
 import { analyzeLogs, LogAnalysisReport } from '../utils/logAnalysis';
-import { analyzeLogsWithAi, importLocalModelConfigs, runDeepSeekStartupMonitor, stopStartupMonitor } from '../services/adbApi';
+import {
+  analyzeApkPackageName,
+  analyzeLogsWithAi,
+  importLocalModelConfigs,
+  runDeepSeekStartupMonitor,
+  startFileScreenrecord,
+  stopFileScreenrecord,
+  stopStartupMonitor,
+} from '../services/adbApi';
 import { AiModelConfig } from '../types/ai';
+import {
+  FLOATING_ACTIONS,
+  FLOATING_APK_PATH_STORAGE_KEY,
+  FLOATING_PACKAGE_NAME_STORAGE_KEY,
+  MAX_FLOATING_ACTIONS,
+  loadFloatingActionIds,
+  saveFloatingActionIds,
+} from '../constants/floatingActions';
+
+const PACKAGE_NAME_RE = /^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$/;
+const ACTIVITY_NAME_RE = /^[A-Za-z0-9_.$]+$/;
+const SAFE_DEVICE_PATH_RE = /^[^\r\n\0;&|`<>$]{1,1024}$/;
+const SAFE_FILE_NAME_RE = /^[^\\/\r\n\0;&|`<>$]{1,128}$/;
+const MEDIA_SAVE_DIR_KEY = 'adb_fast_tools_screenshot_save_dir';
+const DEFAULT_MEDIA_SAVE_DIR = 'C:\\Users\\admin\\Desktop';
+const SCREENRECORD_RESOLUTION_OPTIONS = [
+  { label: '720p 竖屏兼容', value: 'portrait-720', hint: '按设备比例缩放，适合手机竖屏' },
+  { label: '1080p 竖屏高清', value: 'portrait-1080', hint: '按设备比例缩放，清晰度更高' },
+  { label: '720p 横屏兼容', value: 'landscape-720', hint: '按设备比例缩放，适合横屏应用或游戏' },
+  { label: '1080p 横屏高清', value: 'landscape-1080', hint: '按设备比例缩放，横屏高清录制' },
+  { label: '设备默认', value: 'default', hint: '由设备 screenrecord 自动选择' },
+] as const;
+
+function shellQuote(value: string) {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+function isValidPackageName(value: string) {
+  return PACKAGE_NAME_RE.test(value.trim());
+}
+
+function isSafeDevicePath(value: string) {
+  const trimmed = value.trim();
+  return SAFE_DEVICE_PATH_RE.test(trimmed) && !trimmed.startsWith('-');
+}
+
+function formatDuration(totalSeconds: number) {
+  const safeSeconds = Math.max(0, Math.floor(totalSeconds));
+  const hours = Math.floor(safeSeconds / 3600);
+  const minutes = Math.floor((safeSeconds % 3600) / 60);
+  const seconds = safeSeconds % 60;
+  const mm = String(minutes).padStart(2, '0');
+  const ss = String(seconds).padStart(2, '0');
+  return hours > 0 ? `${String(hours).padStart(2, '0')}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+function parseBoundedInt(value: string, fallback: number, min: number, max: number) {
+  if (!/^\d+$/.test(value.trim())) return fallback;
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed)) return fallback;
+  return Math.min(Math.max(parsed, min), max);
+}
+
+function loadSavedLocalPath(key: string) {
+  try {
+    return window.localStorage.getItem(key) || DEFAULT_MEDIA_SAVE_DIR;
+  } catch {
+    return DEFAULT_MEDIA_SAVE_DIR;
+  }
+}
+
+const MONKEY_EVENT_OPTIONS = [
+  { key: 'touch', label: '触摸 (%)', option: '--pct-touch', defaultValue: '15' },
+  { key: 'motion', label: '滑动/手势 (%)', option: '--pct-motion', defaultValue: '10' },
+  { key: 'trackball', label: '轨迹球 (%)', option: '--pct-trackball', defaultValue: '15' },
+  { key: 'rotation', label: '屏幕旋转 (%)', option: '--pct-rotation', defaultValue: '0' },
+  { key: 'nav', label: '基础导航 (%)', option: '--pct-nav', defaultValue: '25' },
+  { key: 'majorNav', label: '主要导航 (%)', option: '--pct-majornav', defaultValue: '15' },
+  { key: 'sysKeys', label: '系统按键 (%)', option: '--pct-syskeys', defaultValue: '2' },
+  { key: 'appSwitch', label: '应用切换 (%)', option: '--pct-appswitch', defaultValue: '2' },
+  { key: 'flip', label: '键盘翻转 (%)', option: '--pct-flip', defaultValue: '1' },
+  { key: 'pinchZoom', label: '双指缩放 (%)', option: '--pct-pinchzoom', defaultValue: '0' },
+  { key: 'permission', label: '权限切换 (%)', option: '--pct-permission', defaultValue: '0' },
+  { key: 'anyEvent', label: '其它事件 (%)', option: '--pct-anyevent', defaultValue: '15' },
+] as const;
+
+const DEFAULT_MONKEY_EVENT_PCTS = MONKEY_EVENT_OPTIONS.reduce<Record<string, string>>((acc, event) => {
+  acc[event.key] = event.defaultValue;
+  return acc;
+}, {});
+
+function isHttpsApiUrl(value: string) {
+  try {
+    return new URL(value).protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function getDeviceStateKey(selectedDevice: string) {
+  return selectedDevice || 'all';
+}
+
+function useDeviceScopedState<T>(
+  selectedDevice: string,
+  defaultValue: T
+): [T, React.Dispatch<React.SetStateAction<T>>] {
+  const deviceKey = getDeviceStateKey(selectedDevice);
+  const [valuesByDevice, setValuesByDevice] = useState<Record<string, T>>({});
+  const hasValue = Object.prototype.hasOwnProperty.call(valuesByDevice, deviceKey);
+  const value = hasValue ? valuesByDevice[deviceKey] : defaultValue;
+
+  const setValue: React.Dispatch<React.SetStateAction<T>> = (nextValue) => {
+    setValuesByDevice((prev) => {
+      const current = Object.prototype.hasOwnProperty.call(prev, deviceKey)
+        ? prev[deviceKey]
+        : defaultValue;
+      const resolved =
+        typeof nextValue === 'function'
+          ? (nextValue as (currentValue: T) => T)(current)
+          : nextValue;
+      return { ...prev, [deviceKey]: resolved };
+    });
+  };
+
+  return [value, setValue];
+}
 
 export function ScreenMirror({ selectedDevice, isCasting, bitrate, addLog, showToast }: { selectedDevice: string; isCasting: boolean; bitrate: string; addLog: AddLogFn; showToast: (msg: string) => void }) {
   const { videoRef, deviceSize } = useScreenStream({ isCasting, selectedDevice, bitrate });
@@ -142,14 +267,38 @@ export function DeviceTab({ executeCommand, addLog }: { executeCommand: ExecuteC
     </div>
   );
 }
-export function FileTab({ executeCommand }: { executeCommand: ExecuteCommandFn }) {
-  const [pullDevice, setPullDevice] = useState('/sdcard/');
+export function FileTab({
+  executeCommand,
+  addLog,
+  selectedDevice,
+}: {
+  executeCommand: ExecuteCommandFn;
+  addLog: AddLogFn;
+  selectedDevice: string;
+}) {
+  const [pullDevice, setPullDevice] = useDeviceScopedState(selectedDevice, '/sdcard/');
   const [pullLocal, setPullLocal] = useState('./');
   const [pushLocal, setPushLocal] = useState('./file.txt');
-  const [pushDevice, setPushDevice] = useState('/sdcard/');
-  const [lsPath, setLsPath] = useState('/sdcard/');
-  const [mkdirPath, setMkdirPath] = useState('/sdcard/test/');
+  const [pushDevice, setPushDevice] = useDeviceScopedState(selectedDevice, '/sdcard/');
+  const [lsPath, setLsPath] = useDeviceScopedState(selectedDevice, '/sdcard/');
+  const [mkdirPath, setMkdirPath] = useDeviceScopedState(selectedDevice, '/sdcard/test/');
   const [browserTarget, setBrowserTarget] = useState<'pull' | 'push' | null>(null);
+
+  const runDeviceLs = () => {
+    if (!isSafeDevicePath(lsPath)) {
+      addLog('列目录失败: 设备路径包含非法字符。');
+      return;
+    }
+    executeCommand(`shell ls -la ${shellQuote(lsPath.trim())}`);
+  };
+
+  const runDeviceMkdir = () => {
+    if (!isSafeDevicePath(mkdirPath)) {
+      addLog('创建目录失败: 设备路径包含非法字符。');
+      return;
+    }
+    executeCommand(`shell mkdir -p ${shellQuote(mkdirPath.trim())}`);
+  };
 
   return (
     <div className="space-y-6">
@@ -191,28 +340,61 @@ export function FileTab({ executeCommand }: { executeCommand: ExecuteCommandFn }
             <div className="flex-1">
               <Input label="列目录路径" value={lsPath} onChange={setLsPath} />
             </div>
-            <Button onClick={() => executeCommand(`shell ls -la ${lsPath}`)}>列目录</Button>
+            <Button onClick={runDeviceLs}>列目录</Button>
           </div>
           <div className="flex gap-3 items-end">
             <div className="flex-1">
               <Input label="创建目录路径" value={mkdirPath} onChange={setMkdirPath} />
             </div>
-            <Button onClick={() => executeCommand(`shell mkdir -p ${mkdirPath}`)}>创建目录</Button>
+            <Button onClick={runDeviceMkdir}>创建目录</Button>
           </div>
         </div>
       </section>
 
-      <DeviceFileBrowser isOpen={browserTarget !== null} onClose={() => setBrowserTarget(null)} onSelect={(path: string) => { if (browserTarget === 'pull') setPullDevice(path); else if (browserTarget === 'push') setPushDevice(path); setBrowserTarget(null); }} executeCommand={executeCommand} initialPath={browserTarget === 'pull' ? (pullDevice.endsWith('/') ? pullDevice : (pullDevice.substring(0, pullDevice.lastIndexOf('/') + 1) || '/sdcard/')) : (pushDevice.endsWith('/') ? pushDevice : (pushDevice.substring(0, pushDevice.lastIndexOf('/') + 1) || '/sdcard/'))} />
+      <DeviceFileBrowser
+        isOpen={browserTarget !== null}
+        onClose={() => setBrowserTarget(null)}
+        onSelect={(path: string) => {
+          if (browserTarget === 'pull') setPullDevice(path);
+          else if (browserTarget === 'push') setPushDevice(path);
+          setBrowserTarget(null);
+        }}
+        executeCommand={executeCommand}
+        initialPath={browserTarget === 'pull' ? (pullDevice.endsWith('/') ? pullDevice : (pullDevice.substring(0, pullDevice.lastIndexOf('/') + 1) || '/sdcard/')) : (pushDevice.endsWith('/') ? pushDevice : (pushDevice.substring(0, pushDevice.lastIndexOf('/') + 1) || '/sdcard/'))}
+        selectMode={browserTarget === 'push' ? 'directory' : 'both'}
+      />
     </div>
   );
 }
 
-export function AppTab({ executeCommand, addLog }: { executeCommand: ExecuteCommandFn; addLog: AddLogFn }) {
+export function AppTab({
+  executeCommand,
+  addLog,
+  selectedDevice,
+}: {
+  executeCommand: ExecuteCommandFn;
+  addLog: AddLogFn;
+  selectedDevice: string;
+}) {
   const [activeTab, setActiveTab] = useState('control');
-  const [apkPath, setApkPath] = useState('');
-  const [pkgName, setPkgName] = useState('');
-  const [activity, setActivity] = useState('');
+  const [apkPath, setApkPath] = useState(() =>
+    window.localStorage.getItem(FLOATING_APK_PATH_STORAGE_KEY) || ''
+  );
+  const [isAnalyzingApk, setIsAnalyzingApk] = useState(false);
+  const [pkgName, setPkgName] = useDeviceScopedState(
+    selectedDevice,
+    window.localStorage.getItem(FLOATING_PACKAGE_NAME_STORAGE_KEY) || ''
+  );
+  const [activity, setActivity] = useDeviceScopedState(selectedDevice, '');
   const [isPackageBrowserOpen, setIsPackageBrowserOpen] = useState(false);
+
+  useEffect(() => {
+    window.localStorage.setItem(FLOATING_APK_PATH_STORAGE_KEY, apkPath.trim());
+  }, [apkPath]);
+
+  useEffect(() => {
+    window.localStorage.setItem(FLOATING_PACKAGE_NAME_STORAGE_KEY, pkgName.trim());
+  }, [pkgName]);
 
   const handleGetCurrentActivity = async () => {
     addLog('> 正在查询当前活动页面...');
@@ -233,14 +415,19 @@ export function AppTab({ executeCommand, addLog }: { executeCommand: ExecuteComm
   };
 
   const handleGetLaunchActivity = async () => {
-    if (!pkgName.trim()) {
+    const pkg = pkgName.trim();
+    if (!pkg) {
       addLog('请先输入包名后再获取启动页 Activity。');
       return;
     }
+    if (!isValidPackageName(pkg)) {
+      addLog('包名格式非法。');
+      return;
+    }
 
-    addLog(`> 正在查询包 ${pkgName} 的启动页 Activity...`);
+    addLog(`> 正在查询包 ${pkg} 的启动页 Activity...`);
     try {
-      const res = await executeCommand(`shell cmd package resolve-activity --brief ${pkgName}`, undefined, true);
+      const res = await executeCommand(`shell cmd package resolve-activity --brief ${pkg}`, undefined, true);
       const output = `${res.stdout || ''}\n${res.stderr || ''}`;
       const lines = output
         .split('\n')
@@ -253,7 +440,7 @@ export function AppTab({ executeCommand, addLog }: { executeCommand: ExecuteComm
         return;
       }
 
-      const fallback = await executeCommand(`shell monkey -p ${pkgName} -c android.intent.category.LAUNCHER 1`, undefined, true);
+      const fallback = await executeCommand(`shell monkey -p ${pkg} -c android.intent.category.LAUNCHER 1`, undefined, true);
       const fallbackOutput = `${fallback.stdout || ''}\n${fallback.stderr || ''}`;
       const match = fallbackOutput.match(/cmp=([A-Za-z0-9._$]+\/[A-Za-z0-9._$]+)/);
       if (match?.[1]) {
@@ -266,6 +453,56 @@ export function AppTab({ executeCommand, addLog }: { executeCommand: ExecuteComm
       if (res.stderr) addLog(res.stderr);
     } catch (e: any) {
       addLog(`获取启动页 Activity 失败: ${e.message}`);
+    }
+  };
+
+  const runPackageCommand = (buildCommand: (pkg: string) => string) => {
+    const pkg = pkgName.trim();
+    if (!isValidPackageName(pkg)) {
+      addLog('包名格式非法。');
+      return;
+    }
+    executeCommand(buildCommand(pkg));
+  };
+
+  const startActivity = () => {
+    const pkg = pkgName.trim();
+    const activityName = activity.trim();
+    if (!isValidPackageName(pkg)) {
+      addLog('包名格式非法。');
+      return;
+    }
+    if (activityName) {
+      if (!ACTIVITY_NAME_RE.test(activityName)) {
+        addLog('Activity 名称格式非法。');
+        return;
+      }
+      executeCommand(`shell am start -n ${pkg}/${activityName}`);
+      return;
+    }
+    executeCommand(`shell monkey -p ${pkg} -c android.intent.category.LAUNCHER 1`);
+  };
+
+  const handleAnalyzeApkPackageName = async () => {
+    const path = apkPath.trim();
+    if (!path) {
+      addLog('请先选择本地 APK 文件。');
+      return;
+    }
+    if (!path.toLowerCase().endsWith('.apk')) {
+      addLog('分析 APK 包名失败: 请选择 .apk 文件。');
+      return;
+    }
+    setIsAnalyzingApk(true);
+    try {
+      addLog(`> 正在分析 APK 包名: ${path}`);
+      const result = await analyzeApkPackageName(path);
+      setPkgName(result.packageName);
+      addLog(`APK 包名: ${result.packageName}`);
+    } catch (e: any) {
+      addLog(`分析 APK 包名失败: ${e.message}`);
+    } finally {
+      setIsAnalyzingApk(false);
     }
   };
 
@@ -284,6 +521,9 @@ export function AppTab({ executeCommand, addLog }: { executeCommand: ExecuteComm
               <Button onClick={() => executeCommand(`install -r "${apkPath}"`)} className="flex-1">安装（替换）</Button>
               <Button onClick={() => executeCommand(`install -g "${apkPath}"`)} className="flex-1">安装（授权）</Button>
             </div>
+            <Button onClick={handleAnalyzeApkPackageName} disabled={isAnalyzingApk} className="w-full">
+              {isAnalyzingApk ? '正在分析 APK 包名...' : '分析 APK 包名'}
+            </Button>
 
             <div className="pt-2 border-t border-zinc-800">
               <div className="flex flex-col gap-1.5">
@@ -302,11 +542,11 @@ export function AppTab({ executeCommand, addLog }: { executeCommand: ExecuteComm
                 </div>
               </div>
               <div className="grid grid-cols-2 gap-3 mt-3">
-                <Button onClick={() => executeCommand(`uninstall ${pkgName}`)} variant="danger">卸载</Button>
-                <Button onClick={() => executeCommand(`uninstall -k ${pkgName}`)} variant="danger">卸载（保留数据）</Button>
-                <Button onClick={() => executeCommand(`shell pm clear ${pkgName}`)} variant="danger">清除应用数据</Button>
-                <Button onClick={() => executeCommand(`shell am force-stop ${pkgName}`)}>强制停止</Button>
-                <Button onClick={() => executeCommand(`shell monkey -p ${pkgName} -c android.intent.category.LAUNCHER 1`)} variant="primary" className="col-span-2">启动应用</Button>
+                <Button onClick={() => runPackageCommand((pkg) => `uninstall ${pkg}`)} variant="danger">卸载</Button>
+                <Button onClick={() => runPackageCommand((pkg) => `uninstall -k ${pkg}`)} variant="danger">卸载（保留数据）</Button>
+                <Button onClick={() => runPackageCommand((pkg) => `shell pm clear ${pkg}`)} variant="danger">清除应用数据</Button>
+                <Button onClick={() => runPackageCommand((pkg) => `shell am force-stop ${pkg}`)}>强制停止</Button>
+                <Button onClick={() => runPackageCommand((pkg) => `shell monkey -p ${pkg} -c android.intent.category.LAUNCHER 1`)} variant="primary" className="col-span-2">启动应用</Button>
               </div>
             </div>
           </div>
@@ -332,10 +572,7 @@ export function AppTab({ executeCommand, addLog }: { executeCommand: ExecuteComm
             </div>
             <Input label="Activity 名称（可选）" value={activity} onChange={setActivity} placeholder="MainActivity" />
             <Button
-              onClick={() => {
-                if (activity) executeCommand(`shell am start -n ${pkgName}/${activity}`);
-                else executeCommand(`shell monkey -p ${pkgName} -c android.intent.category.LAUNCHER 1`);
-              }}
+              onClick={startActivity}
               variant="primary"
               className="w-full"
             >
@@ -346,7 +583,7 @@ export function AppTab({ executeCommand, addLog }: { executeCommand: ExecuteComm
           </div>
         </section>
       )}
-      <PackageBrowser isOpen={isPackageBrowserOpen} onClose={() => setIsPackageBrowserOpen(false)} onSelect={(pkg: string) => { setPkgName(pkg); setIsPackageBrowserOpen(false); }} executeCommand={executeCommand} />
+      <PackageBrowser isOpen={isPackageBrowserOpen} onClose={() => setIsPackageBrowserOpen(false)} onSelect={(pkg: string) => { setPkgName(pkg); setIsPackageBrowserOpen(false); }} executeCommand={executeCommand} cacheKey={selectedDevice} />
     </div>
   );
 }
@@ -376,17 +613,17 @@ export function DebugTab({
   setSelectedModelId: (id: string) => void;
 }) {
   const [activeTab, setActiveTab] = useState('logcat');
-  const [logFilter, setLogFilter] = useState('');
-  const [memPkg, setMemPkg] = useState('');
-  const [serviceName, setServiceName] = useState('');
-  const [analysisPkg, setAnalysisPkg] = useState('');
-  const [analysisReport, setAnalysisReport] = useState<LogAnalysisReport | null>(null);
-  const [localErrorCount, setLocalErrorCount] = useState(0);
-  const [localRiskLevel, setLocalRiskLevel] = useState<'高' | '中' | '低' | '无'>('无');
+  const [logFilter, setLogFilter] = useDeviceScopedState(selectedDevice, '');
+  const [memPkg, setMemPkg] = useDeviceScopedState(selectedDevice, '');
+  const [serviceName, setServiceName] = useDeviceScopedState(selectedDevice, '');
+  const [analysisPkg, setAnalysisPkg] = useDeviceScopedState(selectedDevice, '');
+  const [analysisReport, setAnalysisReport] = useDeviceScopedState<LogAnalysisReport | null>(selectedDevice, null);
+  const [localErrorCount, setLocalErrorCount] = useDeviceScopedState(selectedDevice, 0);
+  const [localRiskLevel, setLocalRiskLevel] = useDeviceScopedState<'高' | '中' | '低' | '无'>(selectedDevice, '无');
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [isMonitoring, setIsMonitoring] = useState(false);
   const [isAnalysisPackageBrowserOpen, setIsAnalysisPackageBrowserOpen] = useState(false);
-  const [aiConclusion, setAiConclusion] = useState('');
+  const [aiConclusion, setAiConclusion] = useDeviceScopedState(selectedDevice, '');
   const [isAiAnalyzing, setIsAiAnalyzing] = useState(false);
   const [monitorStatus, setMonitorStatus] = useState('');
   const [monitorStartedAt, setMonitorStartedAt] = useState<number | null>(null);
@@ -666,6 +903,10 @@ export function DebugTab({
       addLog('请先输入启动自监测包名。');
       return;
     }
+    if (!isValidPackageName(pkg)) {
+      addLog('启动自监测失败: 包名格式非法。');
+      return;
+    }
     setIsMonitoring(true);
     setAiConclusion('');
     setAnalysisReport(null);
@@ -855,6 +1096,7 @@ export function DebugTab({
               setIsAnalysisPackageBrowserOpen(false);
             }}
             executeCommand={executeCommand}
+            cacheKey={selectedDevice}
           />
         </section>
       )}
@@ -864,11 +1106,33 @@ export function DebugTab({
             <Button onClick={() => executeCommand('shell top -n 10')} className="w-full">CPU 前十进程</Button>
             <div className="flex gap-3 items-end pt-2 border-t border-zinc-800">
               <div className="flex-1"><Input label="包名（内存）" value={memPkg} onChange={setMemPkg} /></div>
-              <Button onClick={() => executeCommand(`shell dumpsys meminfo ${memPkg}`)}>内存信息</Button>
+              <Button
+                onClick={() => {
+                  const pkg = memPkg.trim();
+                  if (!isValidPackageName(pkg)) {
+                    addLog('内存信息查询失败: 包名格式非法。');
+                    return;
+                  }
+                  executeCommand(`shell dumpsys meminfo ${pkg}`);
+                }}
+              >
+                内存信息
+              </Button>
             </div>
             <div className="flex gap-3 items-end pt-2 border-t border-zinc-800">
               <div className="flex-1"><Input label="服务名" value={serviceName} onChange={setServiceName} /></div>
-              <Button onClick={() => executeCommand(`shell dumpsys activity services ${serviceName}`)}>服务信息</Button>
+              <Button
+                onClick={() => {
+                  const name = serviceName.trim();
+                  if (!name || !/^[A-Za-z0-9_.$:/-]{1,255}$/.test(name)) {
+                    addLog('服务信息查询失败: 服务名格式非法。');
+                    return;
+                  }
+                  executeCommand(`shell dumpsys activity services ${name}`);
+                }}
+              >
+                服务信息
+              </Button>
             </div>
           </div>
         </section>
@@ -877,52 +1141,160 @@ export function DebugTab({
   );
 }
 
-export function UtilsTab({ executeCommand }: { executeCommand: ExecuteCommandFn }) {
+export function UtilsTab({
+  executeCommand,
+  addLog,
+  selectedDevice,
+}: {
+  executeCommand: ExecuteCommandFn;
+  addLog: AddLogFn;
+  selectedDevice: string;
+}) {
   const [activeTab, setActiveTab] = useState('media');
-  const [customCmd, setCustomCmd] = useState('');
-  const [recordDuration, setRecordDuration] = useState('10');
-  const [recordFileName, setRecordFileName] = useState('');
-  const [recordLocalPath, setRecordLocalPath] = useState('./');
-  const [recordResolution, setRecordResolution] = useState('');
+  const [customCmd, setCustomCmd] = useDeviceScopedState(selectedDevice, '');
+  const [recordFileName, setRecordFileName] = useDeviceScopedState(selectedDevice, '');
   const [isRecording, setIsRecording] = useState(false);
-  const [screenshotFileName, setScreenshotFileName] = useState('');
-  const [screenshotLocalPath, setScreenshotLocalPath] = useState('./');
+  const [isRecordBusy, setIsRecordBusy] = useState(false);
+  const [recordSessionId, setRecordSessionId] = useState('');
+  const [recordStartedAt, setRecordStartedAt] = useState<number | null>(null);
+  const [recordElapsedSeconds, setRecordElapsedSeconds] = useState(0);
+  const [pendingRecordFileName, setPendingRecordFileName] = useState('');
+  const [isResolutionDialogOpen, setIsResolutionDialogOpen] = useState(false);
+  const [screenshotFileName, setScreenshotFileName] = useDeviceScopedState(selectedDevice, '');
+  const [mediaSavePath, setMediaSavePathState] = useState(() => loadSavedLocalPath(MEDIA_SAVE_DIR_KEY));
   const [timeInput, setTimeInput] = useState('');
   const [timestampOutput, setTimestampOutput] = useState('');
   const [timestampError, setTimestampError] = useState('');
+  const [floatingActionIds, setFloatingActionIds] = useState(() =>
+    loadFloatingActionIds(window.localStorage)
+  );
+  const [floatingConfigMessage, setFloatingConfigMessage] = useState('');
+
+  const toggleFloatingAction = (actionId: string) => {
+    const isSelected = floatingActionIds.includes(actionId);
+    if (isSelected && floatingActionIds.length === 1) {
+      setFloatingConfigMessage('至少保留 1 个悬浮窗功能。');
+      return;
+    }
+    if (!isSelected && floatingActionIds.length >= MAX_FLOATING_ACTIONS) {
+      setFloatingConfigMessage(`最多只能选择 ${MAX_FLOATING_ACTIONS} 个功能。`);
+      return;
+    }
+    const next = isSelected
+      ? floatingActionIds.filter((id) => id !== actionId)
+      : [...floatingActionIds, actionId];
+    setFloatingActionIds(next);
+    saveFloatingActionIds(window.localStorage, next);
+    setFloatingConfigMessage('配置已保存，悬浮窗会自动同步。');
+  };
+
+  const setMediaSavePath = (value: string) => {
+    setMediaSavePathState(value);
+    try {
+      window.localStorage.setItem(MEDIA_SAVE_DIR_KEY, value);
+    } catch {
+      // Ignore local storage failures.
+    }
+  };
 
   const getTimestampFilename = (ext: string) => {
     const now = new Date();
     return `ADB_${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}_${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}.${ext}`;
   };
 
-  const joinLocalPath = (dir: string, fileName: string) => {
-    const normalizedDir = (dir.trim() || '.').replace(/[\\/]+$/, '');
-    const separator = normalizedDir.includes('\\') ? '\\' : '/';
-    return `${normalizedDir}${separator}${fileName}`;
+  useEffect(() => {
+    if (!isRecording || !recordStartedAt) {
+      return;
+    }
+    const updateElapsed = () => setRecordElapsedSeconds(Math.floor((Date.now() - recordStartedAt) / 1000));
+    updateElapsed();
+    const timer = window.setInterval(updateElapsed, 1000);
+    return () => window.clearInterval(timer);
+  }, [isRecording, recordStartedAt]);
+
+  const startRecordingWithResolution = async (resolution: string) => {
+    if (isRecordBusy || isRecording || !pendingRecordFileName) return;
+    const selectedResolution = SCREENRECORD_RESOLUTION_OPTIONS.find((item) => item.value === resolution);
+    setIsResolutionDialogOpen(false);
+    setIsRecordBusy(true);
+    try {
+      addLog(`> 开始录屏: ${pendingRecordFileName}`);
+      addLog(`录屏分辨率: ${selectedResolution?.label || resolution}`);
+      const result = await startFileScreenrecord({
+        device: selectedDevice,
+        fileName: pendingRecordFileName,
+        localDir: mediaSavePath,
+        resolution,
+      });
+      setRecordSessionId(result.sessionId);
+      setRecordStartedAt(Date.now());
+      setRecordElapsedSeconds(0);
+      setIsRecording(true);
+      if (result.resolvedSize) addLog(`实际录屏尺寸: ${result.resolvedSize}`);
+      addLog(`录屏已开始，设备临时文件: ${result.devicePath}`);
+    } catch (e: any) {
+      addLog(`开始录屏失败: ${e.message}`);
+      setRecordStartedAt(null);
+      setRecordElapsedSeconds(0);
+    } finally {
+      setIsRecordBusy(false);
+      setPendingRecordFileName('');
+    }
   };
 
   const handleRecordScreen = async () => {
-    if (isRecording) return;
-    setIsRecording(true);
+    if (isRecordBusy) return;
+
+    if (isRecording) {
+      if (!recordSessionId) {
+        addLog('停止录屏失败: 未找到录屏会话。');
+        setIsRecording(false);
+        setRecordStartedAt(null);
+        setRecordElapsedSeconds(0);
+        return;
+      }
+      setIsRecordBusy(true);
+      const totalSeconds = recordStartedAt ? Math.floor((Date.now() - recordStartedAt) / 1000) : recordElapsedSeconds;
+      setRecordElapsedSeconds(totalSeconds);
+      setRecordStartedAt(null);
+      setIsRecording(false);
+      let stopSucceeded = false;
+      try {
+        addLog('> 正在停止录屏并拉取文件...');
+        const result = await stopFileScreenrecord(recordSessionId);
+        if (result.stdout) addLog(result.stdout);
+        if (result.stderr) addLog(result.stderr);
+        addLog(`录屏总时长: ${formatDuration(totalSeconds)}`);
+        if (result.localPath) addLog(`录屏文件已保存到: ${result.localPath}`);
+        stopSucceeded = true;
+      } catch (e: any) {
+        addLog(`停止录屏失败: ${e.message}`);
+        setIsRecording(true);
+      } finally {
+        if (stopSucceeded) setRecordSessionId('');
+        setIsRecordBusy(false);
+      }
+      return;
+    }
+
     const rawFileName = recordFileName.trim() || getTimestampFilename('mp4');
     const currentFileName = rawFileName.toLowerCase().endsWith('.mp4') ? rawFileName : `${rawFileName}.mp4`;
-    const devicePath = `/sdcard/${currentFileName}`;
-    const sizeParam = recordResolution.trim() ? `--size ${recordResolution.trim()}` : '';
-    try {
-      await executeCommand(`shell screenrecord ${sizeParam} --time-limit ${recordDuration} ${devicePath}`);
-      const dest = joinLocalPath(recordLocalPath, currentFileName);
-      await executeCommand(`pull "${devicePath}" "${dest}"`);
-      await executeCommand(`shell rm "${devicePath}"`);
-    } finally {
-      setIsRecording(false);
+    if (!SAFE_FILE_NAME_RE.test(currentFileName)) {
+      addLog('录屏失败: 文件名包含非法字符。');
+      return;
     }
+    setPendingRecordFileName(currentFileName);
+    setIsResolutionDialogOpen(true);
   };
 
   const handleScreenshot = async () => {
     const currentFileName = screenshotFileName.trim() || getTimestampFilename('png');
     const finalFileName = currentFileName.toLowerCase().endsWith('.png') ? currentFileName : `${currentFileName}.png`;
-    let destDir = screenshotLocalPath.trim() || '.';
+    if (!SAFE_FILE_NAME_RE.test(finalFileName)) {
+      addLog('截图失败: 文件名包含非法字符。');
+      return;
+    }
+    let destDir = mediaSavePath.trim() || '.';
     if (!destDir.endsWith('/') && !destDir.endsWith('\\')) destDir += '/';
     await executeCommand(`exec-out screencap -p > "${destDir + finalFileName}"`);
   };
@@ -1004,6 +1376,12 @@ export function UtilsTab({ executeCommand }: { executeCommand: ExecuteCommandFn 
         >
           时间戳转换
         </button>
+        <button
+          onClick={() => setActiveTab('floating')}
+          className={`px-4 py-2 text-sm font-medium rounded-md transition-colors ${activeTab === 'floating' ? 'bg-zinc-800 text-zinc-100 shadow-sm' : 'text-zinc-400 hover:text-zinc-200'}`}
+        >
+          悬浮窗配置
+        </button>
       </div>
 
       {activeTab === 'media' && (
@@ -1013,32 +1391,70 @@ export function UtilsTab({ executeCommand }: { executeCommand: ExecuteCommandFn 
               <h3 className="text-sm font-medium text-zinc-400 mb-3">截图</h3>
               <div className="space-y-3 mb-3">
                 <Input label="文件名（留空自动）" value={screenshotFileName} onChange={setScreenshotFileName} placeholder="自动生成" />
-                <PathInput label="保存到本地路径" value={screenshotLocalPath} onChange={setScreenshotLocalPath} type="directory" />
               </div>
               <Button onClick={handleScreenshot} className="w-full">执行截图</Button>
             </div>
 
             <div className="bg-zinc-950/40 border border-zinc-800 rounded-lg p-4">
               <h3 className="text-sm font-medium text-zinc-400 mb-3">录屏</h3>
-              <div className="grid grid-cols-2 gap-3 mb-3">
-                <Input label="时长（秒）" value={recordDuration} onChange={setRecordDuration} type="number" />
-                <Input label="分辨率（可选）" value={recordResolution} onChange={setRecordResolution} placeholder="例如 1280x720" />
-              </div>
               <div className="space-y-3 mb-3">
                 <Input label="设备文件名" value={recordFileName} onChange={setRecordFileName} placeholder="自动生成" />
-                <PathInput label="保存到本地路径" value={recordLocalPath} onChange={setRecordLocalPath} type="directory" />
               </div>
-              <Button onClick={handleRecordScreen} className="w-full" disabled={isRecording} variant={isRecording ? 'danger' : 'primary'}>
-                {isRecording ? `录制中（最多 ${recordDuration} 秒）` : '录制并拉取到本地'}
+              <div className="mb-3 flex items-center justify-between rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2">
+                <span className="text-xs text-zinc-500">录屏时间</span>
+                <span className={`font-mono text-sm ${isRecording ? 'text-emerald-300' : 'text-zinc-500'}`}>
+                  {formatDuration(recordElapsedSeconds)}
+                </span>
+              </div>
+              <Button onClick={handleRecordScreen} className="w-full" disabled={isRecordBusy} variant={isRecording ? 'danger' : 'primary'}>
+                {isRecordBusy ? '处理中...' : isRecording ? '停止录屏' : '开始录屏'}
               </Button>
             </div>
           </div>
 
           <div className="pt-4 mt-4 border-t border-zinc-800">
+            <div className="mb-4">
+              <PathInput label="截图/录屏保存到本地路径（自动记住）" value={mediaSavePath} onChange={setMediaSavePath} type="directory" />
+            </div>
             <Input label="自定义 ADB 命令（不带 adb 前缀）" value={customCmd} onChange={setCustomCmd} placeholder="shell pm list packages" />
             <Button onClick={() => executeCommand(customCmd)} variant="primary" className="w-full mt-3">执行</Button>
           </div>
         </section>
+      )}
+
+      {isResolutionDialogOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-xl border border-zinc-700 bg-zinc-950 shadow-2xl">
+            <div className="border-b border-zinc-800 px-5 py-4">
+              <h3 className="text-base font-semibold text-zinc-100">选择录屏分辨率</h3>
+              <p className="mt-1 text-sm text-zinc-500">文件: {pendingRecordFileName}</p>
+            </div>
+            <div className="space-y-2 p-4">
+              {SCREENRECORD_RESOLUTION_OPTIONS.map((option) => (
+                <button
+                  key={option.value}
+                  type="button"
+                  onClick={() => startRecordingWithResolution(option.value)}
+                  className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-4 py-3 text-left transition-colors hover:border-emerald-500/60 hover:bg-zinc-800 focus:outline-none focus:ring-2 focus:ring-emerald-500/50"
+                >
+                  <span className="block text-sm font-medium text-zinc-100">{option.label}</span>
+                  <span className="mt-1 block text-xs text-zinc-500">{option.hint}</span>
+                </button>
+              ))}
+            </div>
+            <div className="flex justify-end border-t border-zinc-800 px-4 py-3">
+              <Button
+                variant="default"
+                onClick={() => {
+                  setIsResolutionDialogOpen(false);
+                  setPendingRecordFileName('');
+                }}
+              >
+                取消
+              </Button>
+            </div>
+          </div>
+        </div>
       )}
 
       {activeTab === 'fs' && (
@@ -1073,6 +1489,60 @@ export function UtilsTab({ executeCommand }: { executeCommand: ExecuteCommandFn 
           </div>
         </section>
       )}
+
+      {activeTab === 'floating' && (
+        <section className="bg-zinc-900/50 border border-zinc-800 rounded-xl p-5">
+          <div className="flex items-start justify-between gap-4 mb-5">
+            <div>
+              <h3 className="text-sm font-medium text-zinc-200">悬浮窗快捷功能</h3>
+              <p className="mt-1 text-xs text-zinc-500">
+                勾选无需额外参数、可直接执行的 ADB 功能。悬浮窗中使用滚轮循环切换。
+              </p>
+            </div>
+            <span className={`shrink-0 rounded-full border px-3 py-1 text-xs ${floatingActionIds.length >= MAX_FLOATING_ACTIONS ? 'border-amber-500/40 text-amber-400' : 'border-zinc-700 text-zinc-400'}`}>
+              已选 {floatingActionIds.length}/{MAX_FLOATING_ACTIONS}
+            </span>
+          </div>
+
+          <div className="space-y-5">
+            {(['按键控制', '设备信息', '设备操作', '应用控制', '日志与性能', '实用工具'] as const).map((group) => (
+              <div key={group}>
+                <div className="mb-2 text-xs font-medium text-zinc-500">{group}</div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                  {FLOATING_ACTIONS.filter((action) => action.group === group).map((action) => {
+                    const checked = floatingActionIds.includes(action.id);
+                    return (
+                      <label
+                        key={action.id}
+                        className={`flex cursor-pointer items-center gap-3 rounded-lg border px-3 py-3 transition-colors ${checked ? 'border-emerald-500/45 bg-emerald-500/10' : 'border-zinc-800 bg-zinc-950/50 hover:border-zinc-700'}`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleFloatingAction(action.id)}
+                          className="h-4 w-4 accent-emerald-500"
+                        />
+                        <span className="min-w-0">
+                          <span className={`block text-sm ${action.danger ? 'text-red-400' : checked ? 'text-zinc-100' : 'text-zinc-400'}`}>
+                            {action.name}
+                          </span>
+                          {action.hint && <span className="mt-0.5 block truncate text-[11px] text-zinc-600">{action.hint}</span>}
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {floatingConfigMessage && (
+            <div className="mt-4 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-400">
+              {floatingConfigMessage}
+            </div>
+          )}
+        </section>
+      )}
     </div>
   );
 }
@@ -1095,6 +1565,10 @@ export function ModelTab({
     const trimmedKey = apiKey.trim();
     const trimmedBaseUrl = baseUrl.trim() || 'https://api.openai.com/v1';
     if (!trimmedName || !trimmedKey) return;
+    if (!isHttpsApiUrl(trimmedBaseUrl)) {
+      setImportStatus('Base URL 格式非法，必须使用 HTTPS。');
+      return;
+    }
 
     const newModel: AiModelConfig = {
       id: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
@@ -1128,6 +1602,7 @@ export function ModelTab({
       );
       const newModels: AiModelConfig[] = [];
       for (const item of imported) {
+        if (!isHttpsApiUrl(item.baseUrl)) continue;
         const key = `${item.modelName.trim().toLowerCase()}|${item.baseUrl.trim().toLowerCase()}`;
         if (existingKeys.has(key)) continue;
         existingKeys.add(key);
@@ -1199,26 +1674,117 @@ export function ModelTab({
   );
 }
 
-export function MonkeyTab({ executeCommand }: { executeCommand: ExecuteCommandFn }) {
-  const [pkg, setPkg] = useState('');
-  const [events, setEvents] = useState('1000');
-  const [delay, setDelay] = useState('100');
-  const [pctTouch, setPctTouch] = useState('35');
-  const [pctMotion, setPctMotion] = useState('20');
-  const [pctNav, setPctNav] = useState('10');
-  const [pctMajorNav, setPctMajorNav] = useState('15');
+export function MonkeyTab({
+  executeCommand,
+  addLog,
+  selectedDevice,
+}: {
+  executeCommand: ExecuteCommandFn;
+  addLog: AddLogFn;
+  selectedDevice: string;
+}) {
+  const [pkg, setPkg] = useDeviceScopedState(selectedDevice, '');
+  const [events, setEvents] = useDeviceScopedState(selectedDevice, '1000');
+  const [delay, setDelay] = useDeviceScopedState(selectedDevice, '100');
+  const [eventPcts, setEventPcts] = useDeviceScopedState<Record<string, string>>(
+    selectedDevice,
+    DEFAULT_MONKEY_EVENT_PCTS
+  );
   const [isPackageBrowserOpen, setIsPackageBrowserOpen] = useState(false);
+  const currentEventPcts = { ...DEFAULT_MONKEY_EVENT_PCTS, ...eventPcts };
+
+  const setMonkeyPct = (key: string, value: string) => {
+    setEventPcts((prev) => ({ ...DEFAULT_MONKEY_EVENT_PCTS, ...prev, [key]: value }));
+  };
 
   const runMonkey = () => {
-    if (!pkg) return;
-    executeCommand(`shell monkey -p ${pkg} --throttle ${delay} --pct-touch ${pctTouch} --pct-motion ${pctMotion} --pct-nav ${pctNav} --pct-majornav ${pctMajorNav} --ignore-crashes --ignore-timeouts --ignore-security-exceptions ${events}`);
+    const packageName = pkg.trim();
+    if (!isValidPackageName(packageName)) {
+      addLog('Monkey 测试失败: 包名格式非法。');
+      return;
+    }
+    const eventCount = parseBoundedInt(events, 1000, 1, 1000000);
+    const throttleMs = parseBoundedInt(delay, 100, 0, 60000);
+    const parsedEvents = MONKEY_EVENT_OPTIONS.map((event) => ({
+      ...event,
+      percent: parseBoundedInt(
+        currentEventPcts[event.key],
+        Number(event.defaultValue),
+        0,
+        100
+      ),
+    }));
+    const totalPercent = parsedEvents.reduce((sum, event) => sum + event.percent, 0);
+
+    if (totalPercent !== 100) {
+      addLog(`Monkey 测试失败: 事件占比总和必须为 100%，当前为 ${totalPercent}%。`);
+      return;
+    }
+
+    const eventArgs = parsedEvents.map((event) => `${event.option} ${event.percent}`).join(' ');
+    executeCommand(
+      `shell monkey -p ${packageName} --throttle ${throttleMs} ${eventArgs} --ignore-crashes --ignore-timeouts --ignore-security-exceptions ${eventCount}`
+    );
   };
 
   return (
     <div className="space-y-6">
-      <div className="flex space-x-1 bg-zinc-900/50 p-1 rounded-lg border border-zinc-800 w-fit"><button className="px-4 py-2 text-sm font-medium rounded-md bg-zinc-800 text-zinc-100 shadow-sm">Monkey 测试配置</button></div>
-      <section className="bg-zinc-900/50 border border-zinc-800 rounded-xl p-5"><div className="space-y-4"><div className="flex flex-col gap-1.5"><label className="text-xs font-medium text-zinc-400">目标包名</label><div className="flex gap-2"><input type="text" value={pkg} onChange={(e) => setPkg(e.target.value)} placeholder="com.example.app" className="flex-1 bg-zinc-950 border border-zinc-800 text-zinc-200 text-sm rounded-lg px-3 py-2 focus:outline-none focus:ring-2 focus:ring-emerald-500/50 focus:border-emerald-500/50 transition-all" /><Button onClick={() => setIsPackageBrowserOpen(true)} className="shrink-0 px-3"><Package className="w-4 h-4" /></Button></div></div><div className="grid grid-cols-2 gap-4"><Input label="事件数量" value={events} onChange={setEvents} type="number" /><Input label="节流（毫秒）" value={delay} onChange={setDelay} type="number" /></div><div className="pt-4 border-t border-zinc-800"><h3 className="text-sm font-medium text-zinc-400 mb-3">事件占比</h3><div className="grid grid-cols-2 gap-4"><Input label="触摸 (%)" value={pctTouch} onChange={setPctTouch} type="number" /><Input label="滑动 (%)" value={pctMotion} onChange={setPctMotion} type="number" /><Input label="导航 (%)" value={pctNav} onChange={setPctNav} type="number" /><Input label="主要导航 (%)" value={pctMajorNav} onChange={setPctMajorNav} type="number" /></div></div><Button onClick={runMonkey} variant="primary" className="w-full mt-4 py-3 text-base"><Play className="w-5 h-5 mr-2 inline" /> 开始 Monkey 测试</Button></div></section>
-      <PackageBrowser isOpen={isPackageBrowserOpen} onClose={() => setIsPackageBrowserOpen(false)} onSelect={(selectedPkg: string) => { setPkg(selectedPkg); setIsPackageBrowserOpen(false); }} executeCommand={executeCommand} />
+      <div className="flex space-x-1 bg-zinc-900/50 p-1 rounded-lg border border-zinc-800 w-fit">
+        <button className="px-4 py-2 text-sm font-medium rounded-md bg-zinc-800 text-zinc-100 shadow-sm">
+          Monkey 测试配置
+        </button>
+      </div>
+
+      <section className="bg-zinc-900/50 border border-zinc-800 rounded-xl p-5">
+        <div className="space-y-4">
+          <div className="flex flex-col gap-1.5">
+            <label className="text-xs font-medium text-zinc-400">目标包名</label>
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={pkg}
+                onChange={(e) => setPkg(e.target.value)}
+                placeholder="com.example.app"
+                className="flex-1 bg-zinc-950 border border-zinc-800 text-zinc-200 text-sm rounded-lg px-3 py-2 focus:outline-none focus:ring-2 focus:ring-emerald-500/50 focus:border-emerald-500/50 transition-all"
+              />
+              <Button onClick={() => setIsPackageBrowserOpen(true)} className="shrink-0 px-3">
+                <Package className="w-4 h-4" />
+              </Button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <Input label="事件数量" value={events} onChange={setEvents} type="number" />
+            <Input label="节流（毫秒）" value={delay} onChange={setDelay} type="number" />
+          </div>
+
+          <div className="pt-4 border-t border-zinc-800">
+            <div className="flex items-center justify-between gap-3 mb-3">
+              <h3 className="text-sm font-medium text-zinc-400">事件占比</h3>
+              <span className="text-xs text-zinc-500">
+                总和需为 100%
+              </span>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+              {MONKEY_EVENT_OPTIONS.map((event) => (
+                <div key={event.key}>
+                  <Input
+                    label={event.label}
+                    value={currentEventPcts[event.key]}
+                    onChange={(value) => setMonkeyPct(event.key, value)}
+                    type="number"
+                  />
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <Button onClick={runMonkey} variant="primary" className="w-full mt-4 py-3 text-base">
+            <Play className="w-5 h-5 mr-2 inline" /> 开始 Monkey 测试
+          </Button>
+        </div>
+      </section>
+      <PackageBrowser isOpen={isPackageBrowserOpen} onClose={() => setIsPackageBrowserOpen(false)} onSelect={(selectedPkg: string) => { setPkg(selectedPkg); setIsPackageBrowserOpen(false); }} executeCommand={executeCommand} cacheKey={selectedDevice} />
     </div>
   );
 }

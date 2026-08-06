@@ -18,6 +18,19 @@ import { Device } from './types/adb';
 import { AiModelConfig } from './types/ai';
 import { loadSecureModelConfigs, saveSecureModelConfigs } from './utils/secureModelStore';
 
+type AppControlResult = {
+  success: boolean;
+  error?: string;
+};
+
+declare global {
+  interface Window {
+    adbAppControl?: {
+      restart: () => Promise<AppControlResult>;
+    };
+  }
+}
+
 export default function App() {
   const [devices, setDevices] = useState<Device[]>([]);
   const [selectedDevice, setSelectedDevice] = useState<string>('all');
@@ -42,6 +55,7 @@ export default function App() {
   const [selectedModelId, setSelectedModelId] = useState('');
   const [aiEnabled, setAiEnabled] = useState(false);
   const [isModelStoreReady, setIsModelStoreReady] = useState(false);
+  const [isRestarting, setIsRestarting] = useState(false);
   const pendingLogsRef = useRef<string[]>([]);
   const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -203,6 +217,9 @@ export default function App() {
     }
   };
 
+  const isAdbTcpAddress = (value: string) =>
+    /^([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\]):([1-9]\d{0,4})$/.test(value.trim());
+
   useEffect(() => {
     fetchDevices();
   }, []);
@@ -242,6 +259,10 @@ export default function App() {
   };
 
   const connectDevice = async () => {
+    if (!isAdbTcpAddress(connectAddress)) {
+      addLog('连接失败: 地址格式非法，请使用 host:port。');
+      return;
+    }
     addLog(`> 执行命令: adb connect ${connectAddress}`);
     try {
       const data = await connectAdb(connectAddress);
@@ -256,6 +277,10 @@ export default function App() {
   const disconnectDevice = async () => {
     if (selectedDevice === 'all') {
       addLog('请先选择要断开的具体设备。');
+      return;
+    }
+    if (!isAdbTcpAddress(selectedDevice)) {
+      addLog('断开失败: 仅无线 ADB 地址可断开；USB 设备请直接拔线或关闭调试。');
       return;
     }
 
@@ -327,6 +352,29 @@ export default function App() {
       return;
     }
     setShowScreenMirror(true);
+  };
+
+  const restartApp = async () => {
+    if (isRestarting) return;
+    setIsRestarting(true);
+    addLog('> 正在重启应用服务...');
+
+    try {
+      if (!window.adbAppControl) {
+        window.location.reload();
+        return;
+      }
+
+      const result = await window.adbAppControl.restart();
+      if (!result.success) {
+        throw new Error(result.error || '重启失败');
+      }
+    } catch (e: any) {
+      setIsRestarting(false);
+      const message = e?.message || '重启失败';
+      addLog(`重启失败: ${message}`);
+      showToast(message);
+    }
   };
 
   const allDevicesLabel =
@@ -435,7 +483,35 @@ export default function App() {
   );
 
   return (
-    <div className="flex h-screen bg-zinc-950 text-zinc-300 font-sans overflow-hidden">
+    <div className="relative flex h-screen bg-zinc-950 text-zinc-300 font-sans overflow-hidden" aria-busy={isRestarting}>
+      {isRestarting && (
+        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-zinc-950/50 backdrop-blur-md">
+          <div className="flex w-full flex-col items-center gap-8">
+            <div className="restart-ecg-fullscreen-container">
+              <svg
+                className="restart-ecg-svg-canvas"
+                viewBox="0 0 1000 200"
+                preserveAspectRatio="none"
+                aria-hidden="true"
+              >
+                <path
+                  className="restart-ecg-head-glow"
+                  d="M 0,100 C 150,100 250,100 350,100 C 370,100 380,95 390,100 C 400,105 405,100 410,50 C 412,10 418,175 420,180 C 422,185 427,88 435,100 C 450,118 465,92 485,100 C 510,100 520,100 535,100 C 545,100 550,105 555,40 C 557,-15 563,190 566,195 C 569,200 573,85 585,100 C 600,120 610,95 625,100 C 640,100 647,102 652,85 C 653,60 658,135 660,140 C 662,145 667,95 674,100 C 685,110 695,95 710,100 C 800,100 900,100 1000,100"
+                />
+                <path
+                  className="restart-ecg-real-line"
+                  d="M 0,100 C 150,100 250,100 350,100 C 370,100 380,95 390,100 C 400,105 405,100 410,50 C 412,10 418,175 420,180 C 422,185 427,88 435,100 C 450,118 465,92 485,100 C 510,100 520,100 535,100 C 545,100 550,105 555,40 C 557,-15 563,190 566,195 C 569,200 573,85 585,100 C 600,120 610,95 625,100 C 640,100 647,102 652,85 C 653,60 658,135 660,140 C 662,145 667,95 674,100 C 685,110 695,95 710,100 C 800,100 900,100 1000,100"
+                  fill="none"
+                />
+              </svg>
+            </div>
+            <div className="rounded-full border border-zinc-700/80 bg-zinc-950/80 px-5 py-2 text-sm font-medium text-zinc-100 shadow-2xl shadow-black/30">
+              正在重启中..
+            </div>
+          </div>
+        </div>
+      )}
+
       {toast.visible && (
         <div className="fixed top-6 left-1/2 -translate-x-1/2 bg-red-500/90 text-white px-4 py-2 rounded-full text-sm font-medium shadow-lg flex items-center gap-2 z-50 transition-opacity">
           <AlertTriangle className="w-4 h-4" />
@@ -586,6 +662,14 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-3">
+            <button
+              onClick={restartApp}
+              disabled={isRestarting}
+              className="flex items-center gap-1.5 px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 disabled:opacity-60 disabled:cursor-not-allowed text-zinc-200 text-sm font-medium rounded-md transition-colors border border-zinc-700"
+              title="重启应用服务"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isRestarting ? 'animate-spin' : ''}`} /> 重启
+            </button>
             {showScreenMirror && (
               <>
                 <div className="flex items-center gap-2 text-sm font-medium text-zinc-200 mr-2">
@@ -619,10 +703,16 @@ export default function App() {
             <div className="flex-1 flex flex-col min-w-0">
               <div className="flex-1 overflow-y-auto p-6 min-h-0">
                 <div className="max-w-4xl mx-auto">
-                  {activeTab === 'device' && <DeviceTab executeCommand={executeCommand} addLog={addLog} />}
-                  {activeTab === 'file' && <FileTab executeCommand={executeCommand} />}
-                  {activeTab === 'app' && <AppTab executeCommand={executeCommand} addLog={addLog} />}
-                  {activeTab === 'debug' && (
+                  <div hidden={activeTab !== 'device'}>
+                    <DeviceTab executeCommand={executeCommand} addLog={addLog} />
+                  </div>
+                  <div hidden={activeTab !== 'file'}>
+                    <FileTab executeCommand={executeCommand} addLog={addLog} selectedDevice={selectedDevice} />
+                  </div>
+                  <div hidden={activeTab !== 'app'}>
+                    <AppTab executeCommand={executeCommand} addLog={addLog} selectedDevice={selectedDevice} />
+                  </div>
+                  <div hidden={activeTab !== 'debug'}>
                     <DebugTab
                       executeCommand={executeCommand}
                       selectedDevice={selectedDevice}
@@ -636,15 +726,19 @@ export default function App() {
                       selectedModelId={selectedModelId}
                       setSelectedModelId={setSelectedModelId}
                     />
-                  )}
-                  {activeTab === 'model' && (
+                  </div>
+                  <div hidden={activeTab !== 'model'}>
                     <ModelTab
                       modelConfigs={modelConfigs}
                       setModelConfigs={setModelConfigs}
                     />
-                  )}
-                  {activeTab === 'utils' && <UtilsTab executeCommand={executeCommand} />}
-                  {activeTab === 'monkey' && <MonkeyTab executeCommand={executeCommand} />}
+                  </div>
+                  <div hidden={activeTab !== 'utils'}>
+                    <UtilsTab executeCommand={executeCommand} addLog={addLog} selectedDevice={selectedDevice} />
+                  </div>
+                  <div hidden={activeTab !== 'monkey'}>
+                    <MonkeyTab executeCommand={executeCommand} addLog={addLog} selectedDevice={selectedDevice} />
+                  </div>
                 </div>
               </div>
 

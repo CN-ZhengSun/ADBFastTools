@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, safeStorage, screen } = require('electron');
 const { spawn, spawnSync } = require('child_process');
 const { pathToFileURL } = require('url');
 const fs = require('fs');
@@ -13,7 +13,17 @@ const STARTUP_TIMEOUT_MS = 30000;
 let backendProcess = null;
 let backendServer = null;
 let mainWindow = null;
+let floatingWindow = null;
+let floatingBallAnchor = null;
+let floatingIsExpanded = false;
+let floatingAnimationToken = 0;
+let currentBackendPort = null;
 let shuttingDown = false;
+
+const FLOATING_LAYOUT = {
+  collapsed: { width: 190, height: 124, ballCenter: { x: 95, y: 74 } },
+  expanded: { width: 430, height: 430, ballCenter: { x: 326, y: 308 } },
+};
 
 const logFile = path.join(os.tmpdir(), 'adb-fast-tools-main.log');
 const debugEnabled = process.env.ADB_FASTTOOLS_DEBUG === '1';
@@ -24,6 +34,260 @@ function writeLog(message) {
     fs.appendFileSync(logFile, `[${new Date().toISOString()}] ${message}\n`);
   } catch {}
 }
+
+function signalWindowReady(port, targetReadyFile) {
+  const readyFile = targetReadyFile || process.env.ADB_FASTTOOLS_READY_FILE;
+  if (!readyFile) return;
+  try {
+    fs.mkdirSync(path.dirname(readyFile), { recursive: true });
+    fs.writeFileSync(
+      readyFile,
+      JSON.stringify({
+        ready: true,
+        port,
+        pid: process.pid,
+        time: new Date().toISOString(),
+      })
+    );
+  } catch (err) {
+    writeLog(`signalWindowReady failed: ${err?.message || err}`);
+  }
+}
+
+function showMainWindow() {
+  if (!mainWindow) return;
+  if (mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.setSkipTaskbar(false);
+  mainWindow.show();
+  if (floatingWindow && !floatingWindow.isDestroyed()) floatingWindow.hide();
+  mainWindow.focus();
+  mainWindow.moveTop();
+  app.focus({ steal: true });
+  mainWindow.setAlwaysOnTop(true, 'normal');
+  setTimeout(() => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.setAlwaysOnTop(false);
+    }
+  }, 800);
+}
+
+function getFloatingBounds(expanded) {
+  const display = mainWindow && !mainWindow.isDestroyed()
+    ? screen.getDisplayMatching(mainWindow.getBounds())
+    : screen.getPrimaryDisplay();
+  const { x, y, width, height } = display.workArea;
+  const layout = expanded ? FLOATING_LAYOUT.expanded : FLOATING_LAYOUT.collapsed;
+  const windowWidth = layout.width;
+  const windowHeight = layout.height;
+  return {
+    x: x + width - windowWidth - 24,
+    y: y + Math.round((height - windowHeight) / 2),
+    width: windowWidth,
+    height: windowHeight,
+  };
+}
+
+function getSafeFloatingAnchor(anchor) {
+  const { workArea } = screen.getDisplayNearestPoint(anchor);
+  const { width, height, ballCenter } = FLOATING_LAYOUT.expanded;
+  const minX = workArea.x + ballCenter.x;
+  const maxX = workArea.x + workArea.width - (width - ballCenter.x);
+  const minY = workArea.y + ballCenter.y;
+  const maxY = workArea.y + workArea.height - (height - ballCenter.y);
+  return {
+    x: Math.min(Math.max(anchor.x, minX), Math.max(minX, maxX)),
+    y: Math.min(Math.max(anchor.y, minY), Math.max(minY, maxY)),
+  };
+}
+
+function getFloatingTargetBounds(expanded, anchor) {
+  const layout = expanded ? FLOATING_LAYOUT.expanded : FLOATING_LAYOUT.collapsed;
+  const safeAnchor = getSafeFloatingAnchor(anchor);
+  return {
+    x: safeAnchor.x - layout.ballCenter.x,
+    y: safeAnchor.y - layout.ballCenter.y,
+    width: layout.width,
+    height: layout.height,
+  };
+}
+
+function animateFloatingBounds(expanded) {
+  if (!floatingWindow || floatingWindow.isDestroyed() || !floatingBallAnchor) return;
+  const token = ++floatingAnimationToken;
+  const start = floatingWindow.getBounds();
+  const target = getFloatingTargetBounds(expanded, floatingBallAnchor);
+  const startedAt = Date.now();
+  const duration = 320;
+
+  const step = () => {
+    if (token !== floatingAnimationToken || !floatingWindow || floatingWindow.isDestroyed()) return;
+    const progress = Math.min((Date.now() - startedAt) / duration, 1);
+    const eased = 1 - Math.pow(1 - progress, 3);
+    const interpolate = (from, to) => Math.round(from + (to - from) * eased);
+    floatingWindow.setBounds({
+      x: interpolate(start.x, target.x),
+      y: interpolate(start.y, target.y),
+      width: interpolate(start.width, target.width),
+      height: interpolate(start.height, target.height),
+    });
+    if (progress < 1) setTimeout(step, 16);
+  };
+  step();
+}
+
+function setFloatingExpanded(expanded) {
+  if (!floatingWindow || floatingWindow.isDestroyed()) return;
+  const current = floatingWindow.getBounds();
+  if (!floatingBallAnchor) {
+    const localCenter = floatingIsExpanded
+      ? FLOATING_LAYOUT.expanded.ballCenter
+      : FLOATING_LAYOUT.collapsed.ballCenter;
+    floatingBallAnchor = { x: current.x + localCenter.x, y: current.y + localCenter.y };
+  }
+  floatingBallAnchor = getSafeFloatingAnchor(floatingBallAnchor);
+  floatingAnimationToken += 1;
+  floatingIsExpanded = expanded;
+  animateFloatingBounds(expanded);
+}
+
+function moveFloatingWindowTo(desiredX, desiredY) {
+  if (!floatingWindow || floatingWindow.isDestroyed()) return;
+  const layout = floatingIsExpanded ? FLOATING_LAYOUT.expanded : FLOATING_LAYOUT.collapsed;
+  floatingBallAnchor = getSafeFloatingAnchor({
+    x: desiredX + layout.ballCenter.x,
+    y: desiredY + layout.ballCenter.y,
+  });
+  floatingWindow.setPosition(
+    floatingBallAnchor.x - layout.ballCenter.x,
+    floatingBallAnchor.y - layout.ballCenter.y
+  );
+}
+
+async function createFloatingWindow() {
+  if (floatingWindow && !floatingWindow.isDestroyed()) return floatingWindow;
+  if (!currentBackendPort) return null;
+
+  floatingWindow = new BrowserWindow({
+    ...getFloatingBounds(false),
+    show: false,
+    frame: false,
+    transparent: true,
+    resizable: false,
+    maximizable: false,
+    minimizable: false,
+    closable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    hasShadow: false,
+    backgroundColor: '#00000000',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+  floatingWindow.setAlwaysOnTop(true, 'floating');
+  await floatingWindow.loadURL(`http://127.0.0.1:${currentBackendPort}/?mode=floating`);
+  floatingWindow.on('closed', () => {
+    floatingWindow = null;
+    floatingBallAnchor = null;
+  });
+  return floatingWindow;
+}
+
+async function showFloatingWindow() {
+  const target = await createFloatingWindow();
+  if (!target || target.isDestroyed()) return;
+  const bounds = target.getBounds();
+  if (!floatingBallAnchor) {
+    const localCenter = floatingIsExpanded
+      ? FLOATING_LAYOUT.expanded.ballCenter
+      : FLOATING_LAYOUT.collapsed.ballCenter;
+    floatingBallAnchor = { x: bounds.x + localCenter.x, y: bounds.y + localCenter.y };
+  }
+  floatingBallAnchor = getSafeFloatingAnchor(floatingBallAnchor);
+  floatingIsExpanded = false;
+  floatingAnimationToken += 1;
+  target.setBounds(getFloatingTargetBounds(false, floatingBallAnchor));
+  target.showInactive();
+}
+
+ipcMain.on('floating:set-expanded', (event, expanded) => {
+  if (!floatingWindow || event.sender !== floatingWindow.webContents) return;
+  setFloatingExpanded(expanded === true);
+});
+
+ipcMain.on('floating:restore-main', (event) => {
+  if (!floatingWindow || event.sender !== floatingWindow.webContents) return;
+  showMainWindow();
+});
+
+ipcMain.on('floating:move-to', (event, x, y) => {
+  if (!floatingWindow || event.sender !== floatingWindow.webContents) return;
+  if (!Number.isInteger(x) || !Number.isInteger(y)) return;
+  if (Math.abs(x) > 1000000 || Math.abs(y) > 1000000) return;
+  moveFloatingWindowTo(x, y);
+});
+
+function getSecureModelStorePath() {
+  return path.join(app.getPath('userData'), 'secure-models.bin');
+}
+
+function readSecureModels() {
+  if (!safeStorage.isEncryptionAvailable()) return null;
+  const storePath = getSecureModelStorePath();
+  if (!fs.existsSync(storePath)) return null;
+  const encrypted = fs.readFileSync(storePath);
+  return safeStorage.decryptString(encrypted);
+}
+
+function writeSecureModels(rawJson) {
+  if (!safeStorage.isEncryptionAvailable()) {
+    throw new Error('系统安全存储当前不可用');
+  }
+  if (typeof rawJson !== 'string' || rawJson.length > 1024 * 1024) {
+    throw new Error('模型配置数据非法');
+  }
+  const storePath = getSecureModelStorePath();
+  fs.mkdirSync(path.dirname(storePath), { recursive: true });
+  const encrypted = safeStorage.encryptString(rawJson);
+  fs.writeFileSync(storePath, encrypted);
+}
+
+ipcMain.handle('secure-model-store:get', () => {
+  try {
+    return { success: true, raw: readSecureModels() };
+  } catch (err) {
+    return { success: false, error: err?.message || '读取模型配置失败' };
+  }
+});
+
+ipcMain.handle('secure-model-store:set', (_event, rawJson) => {
+  try {
+    writeSecureModels(rawJson);
+    return { success: true };
+  } catch (err) {
+    return { success: false, error: err?.message || '保存模型配置失败' };
+  }
+});
+
+ipcMain.handle('app:restart', async () => {
+  if (!mainWindow) return { success: false, error: 'Main window is not ready.' };
+  try {
+    await stopBackendServer();
+    const port = await startBackendServer(DEFAULT_PORT);
+    currentBackendPort = port;
+    await waitForServer(port, STARTUP_TIMEOUT_MS);
+    await mainWindow.loadURL(`http://127.0.0.1:${port}`);
+    showMainWindow();
+    signalWindowReady(port);
+    return { success: true };
+  } catch (err) {
+    return { success: false, error: err?.message || 'Restart failed.' };
+  }
+});
 
 function resolveNpmCommand() {
   return process.platform === 'win32' ? 'npm.cmd' : 'npm';
@@ -75,6 +339,13 @@ function getServerEntryPath() {
     return path.join(process.resourcesPath, 'app', 'build-server', 'server.js');
   }
   return path.join(__dirname, '..', 'build-server', 'server.js');
+}
+
+function getAppIconPath() {
+  if (app.isPackaged) {
+    return path.join(process.resourcesPath, 'app', 'build', 'icon.ico');
+  }
+  return path.join(__dirname, '..', 'build', 'icon.ico');
 }
 
 function canListenOnPort(port) {
@@ -168,19 +439,21 @@ async function startBackendServer(preferredPort) {
   }
 
   backendProcess.stdout.on('data', (chunk) => {
-    process.stdout.write(`[backend] ${chunk.toString()}`);
+    const message = `[backend] ${chunk.toString()}`;
+    writeLog(message.trimEnd());
   });
 
   backendProcess.stderr.on('data', (chunk) => {
-    process.stderr.write(`[backend] ${chunk.toString()}`);
+    const message = `[backend] ${chunk.toString()}`;
+    writeLog(message.trimEnd());
   });
 
   backendProcess.on('exit', (code, signal) => {
-    console.log(`[backend] exited code=${code} signal=${signal}`);
+    writeLog(`[backend] exited code=${code} signal=${signal}`);
   });
 
   backendProcess.on('error', (err) => {
-    console.error('[backend] process error:', err);
+    writeLog(`[backend] process error: ${err?.stack || err?.message || err}`);
   });
 
   return port;
@@ -207,7 +480,7 @@ async function stopBackendServer() {
       backendProcess.kill('SIGTERM');
     }
   } catch (err) {
-    console.error('[backend] kill failed:', err);
+    writeLog(`[backend] kill failed: ${err?.stack || err?.message || err}`);
   } finally {
     backendProcess = null;
   }
@@ -216,6 +489,7 @@ async function stopBackendServer() {
 async function createMainWindow() {
   writeLog('createMainWindow begin');
   const port = await startBackendServer(DEFAULT_PORT);
+  currentBackendPort = port;
   writeLog(`waiting backend port=${port}`);
   await waitForServer(port, STARTUP_TIMEOUT_MS);
   writeLog('backend health check passed');
@@ -226,32 +500,51 @@ async function createMainWindow() {
     height: 900,
     minWidth: 1200,
     minHeight: 760,
+    show: true,
     autoHideMenuBar: true,
+    icon: getAppIconPath(),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
     },
   });
 
   await mainWindow.loadURL(`http://127.0.0.1:${port}`);
   writeLog('mainWindow loadURL done');
+  showMainWindow();
+  signalWindowReady(port);
 
   mainWindow.on('closed', () => {
     mainWindow = null;
+    if (floatingWindow && !floatingWindow.isDestroyed()) floatingWindow.destroy();
+  });
+
+  mainWindow.on('minimize', () => {
+    mainWindow.setSkipTaskbar(true);
+    mainWindow.hide();
+    showFloatingWindow().catch((err) => writeLog(`showFloatingWindow failed: ${err?.message || err}`));
+  });
+
+  mainWindow.on('restore', () => {
+    if (floatingWindow && !floatingWindow.isDestroyed()) floatingWindow.hide();
+    mainWindow.setSkipTaskbar(false);
   });
 }
 
-const gotLock = app.requestSingleInstanceLock();
+const gotLock = app.requestSingleInstanceLock({
+  readyFile: process.env.ADB_FASTTOOLS_READY_FILE || '',
+});
 writeLog(`singleInstanceLock=${gotLock}`);
 if (!gotLock) {
   app.quit();
 } else {
-  app.on('second-instance', () => {
-    if (!mainWindow) return;
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.focus();
+  app.on('second-instance', (_event, _commandLine, _workingDirectory, additionalData) => {
+    showMainWindow();
+    if (additionalData?.readyFile) {
+      signalWindowReady(currentBackendPort || DEFAULT_PORT, additionalData.readyFile);
+    }
   });
 
   app.on('window-all-closed', () => {
@@ -266,7 +559,7 @@ if (!gotLock) {
     shuttingDown = true;
     event.preventDefault();
     stopBackendServer()
-      .catch((err) => console.error('Backend stop failed:', err))
+      .catch((err) => writeLog(`Backend stop failed: ${err?.stack || err?.message || err}`))
       .finally(() => app.exit(0));
   });
 

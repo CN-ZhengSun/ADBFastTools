@@ -8,6 +8,10 @@ export function registerFsRoutes(app: Express) {
   app.get("/api/fs/list", (req, res) => {
     try {
       const targetPath = (req.query.path as string) || os.homedir();
+      if (typeof targetPath !== "string" || targetPath.length > 4096 || /[\u0000-\u001f]/.test(targetPath)) {
+        res.status(400).json({ success: false, error: "路径非法" });
+        return;
+      }
       const resolvedPath = path.resolve(targetPath);
       const items = fs.readdirSync(resolvedPath, { withFileTypes: true });
 
@@ -31,6 +35,10 @@ export function registerFsRoutes(app: Express) {
 
   app.get("/api/fs/pick", (req, res) => {
     const type = req.query.type as string; // 'file' or 'directory'
+    if (type !== "file" && type !== "directory") {
+      res.status(400).json({ success: false, error: "选择器类型非法" });
+      return;
+    }
     const platform = os.platform();
 
     if (platform === "win32") {

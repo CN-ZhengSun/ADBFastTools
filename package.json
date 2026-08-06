@@ -16,7 +16,9 @@
     "panel:build": "npm run build && npm run build:server && electron-builder --config electron-builder.json"
   },
   "dependencies": {
-    "express": "^4.21.2",
+    "events": "^3.3.0",
+    "express": "^4.22.2",
+    "stream-browserify": "^3.0.0",
     "ws": "^8.21.0"
   },
   "devDependencies": {

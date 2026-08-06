@@ -12,12 +12,14 @@
   "files": [
     "dist/**/*",
     "build-server/**/*",
+    "build/icon.ico",
     "electron/**/*",
     "AIModles/modles.md",
     "package.json"
   ],
   "win": {
     "signAndEditExecutable": false,
+    "icon": "build/icon.ico",
     "target": ["nsis"],
     "artifactName": "ADB-Fast-Tools-Setup-${version}.${ext}"
   },

@@ -6,6 +6,8 @@ import { AddLogFn } from '../types/adb';
 type DeviceSize = { width: number; height: number };
 type InteractionState = { startX: number; startY: number; startTime: number; isDown: boolean };
 
+const SAFE_INPUT_TEXT_RE = /^[A-Za-z0-9 .,!?:;@_+=/()#%-]{1,200}$/;
+
 export function useDeviceInput({
   selectedDevice,
   addLog,
@@ -68,12 +70,19 @@ export function useDeviceInput({
     if (action === 'tap') command = `shell input tap ${params.x} ${params.y}`;
     else if (action === 'swipe') command = `shell input swipe ${params.startX} ${params.startY} ${params.endX} ${params.endY} ${params.duration}`;
     else if (action === 'keyevent') command = `shell input keyevent ${params.keycode}`;
-    else if (action === 'text') command = `shell input text "${params.text.replace(/"/g, '\\"')}"`;
+    else if (action === 'text') {
+      const text = String(params.text || '');
+      if (!SAFE_INPUT_TEXT_RE.test(text)) {
+        showToast('输入文本包含不支持的字符。');
+        return;
+      }
+      command = `shell input text ${text.replace(/\s/g, '%s')}`;
+    }
 
     const start = Date.now();
     executeAdb(command, selectedDevice)
       .then(() => {
-        addLog(`[${timeStr}][${devId}][普通][${actionLabel}] ${logMsg} (${Date.now() - start}ms)`);
+        addLog(`[${timeStr}][${devId}][控制][${actionLabel}] ${logMsg} (${Date.now() - start}ms)`);
       })
       .catch((err) => showToast(`执行请求失败: ${err.message}`));
   };

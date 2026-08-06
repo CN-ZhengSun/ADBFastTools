@@ -56,10 +56,20 @@ function getDeepSeekSessionPaths() {
   const profileDir =
     process.env.ADB_FAST_TOOLS_DEEPSEEK_PROFILE_DIR ||
     path.join(sessionRoot, "profile");
-  const cookieFilePath =
+  return { sessionRoot, profileDir };
+}
+
+function deleteLegacyCookieFile(sessionRoot: string) {
+  const legacyPath =
     process.env.ADB_FAST_TOOLS_DEEPSEEK_COOKIE_FILE ||
     path.join(sessionRoot, "deepseek-cookies.json");
-  return { sessionRoot, profileDir, cookieFilePath };
+  try {
+    if (fs.existsSync(legacyPath)) {
+      fs.unlinkSync(legacyPath);
+    }
+  } catch {
+    // Best-effort cleanup for the old plaintext cookie export.
+  }
 }
 
 function normalizeSameSite(value: unknown): "Strict" | "Lax" | "None" | undefined {
@@ -417,29 +427,14 @@ async function configureBrowserViewport(client: CdpClient) {
   }).catch(() => undefined);
 }
 
-async function importDeepSeekCookies(client: CdpClient, cookieFilePath: string) {
-  const cookies = readCookieFile(cookieFilePath);
-  if (cookies.length === 0) return 0;
+async function importDeepSeekCookies(client: CdpClient) {
   await client.send("Network.enable");
-  await client.send("Network.setCookies", { cookies });
-  await client.send("Page.navigate", { url: DEEPSEEK_URL });
-  await sleep();
-  return cookies.length;
+  return 0;
 }
 
-async function exportDeepSeekCookies(client: CdpClient, cookieFilePath: string) {
+async function exportDeepSeekCookies(client: CdpClient) {
   await client.send("Network.enable");
-  const result = await client.send("Network.getAllCookies");
-  const cookies = Array.isArray(result?.cookies)
-    ? result.cookies.filter((cookie: CookieLike) => {
-        const domain = cookie.domain || "";
-        return domain.includes("deepseek.com");
-      })
-    : [];
-  if (cookies.length === 0) return 0;
-  fs.mkdirSync(path.dirname(cookieFilePath), { recursive: true });
-  fs.writeFileSync(cookieFilePath, JSON.stringify({ cookies }, null, 2), "utf8");
-  return cookies.length;
+  return 0;
 }
 
 export async function analyzeWithDeepSeekWeb(options: DeepSeekWebOptions): Promise<string> {
@@ -450,10 +445,11 @@ export async function analyzeWithDeepSeekWeb(options: DeepSeekWebOptions): Promi
 
   const timeoutMs = options.timeoutMs ?? 300000;
   const port = await findAvailablePort();
-  const { sessionRoot, profileDir, cookieFilePath } = getDeepSeekSessionPaths();
+  const { sessionRoot, profileDir } = getDeepSeekSessionPaths();
   const showBrowser = shouldShowDeepSeekBrowser();
   fs.mkdirSync(sessionRoot, { recursive: true });
   fs.mkdirSync(profileDir, { recursive: true });
+  deleteLegacyCookieFile(sessionRoot);
 
   const browserArgs = [
     `--remote-debugging-port=${port}`,
@@ -495,7 +491,7 @@ export async function analyzeWithDeepSeekWeb(options: DeepSeekWebOptions): Promi
     await client.send("Page.bringToFront");
     await sleep();
 
-    await importDeepSeekCookies(client, cookieFilePath);
+    await importDeepSeekCookies(client);
     await sleep();
 
     await waitForInputBox(client, 180000);
@@ -545,7 +541,7 @@ export async function analyzeWithDeepSeekWeb(options: DeepSeekWebOptions): Promi
   } finally {
     if (client) {
       try {
-        await exportDeepSeekCookies(client, cookieFilePath);
+        await exportDeepSeekCookies(client);
       } catch {
         // Cookie export is best-effort; analysis result should not be masked by it.
       }

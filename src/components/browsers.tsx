@@ -8,6 +8,7 @@ type PackageBrowserProps = {
   onClose: () => void;
   onSelect: (pkg: string) => void;
   executeCommand: ExecuteCommandFn;
+  cacheKey?: string;
 };
 
 type DeviceFileBrowserProps = {
@@ -16,19 +17,20 @@ type DeviceFileBrowserProps = {
   onSelect: (path: string) => void;
   executeCommand: ExecuteCommandFn;
   initialPath?: string;
+  selectMode?: 'file' | 'directory' | 'both';
 };
 
-export function PackageBrowser({ isOpen, onClose, onSelect, executeCommand }: PackageBrowserProps) {
+export function PackageBrowser({ isOpen, onClose, onSelect, executeCommand, cacheKey = 'default' }: PackageBrowserProps) {
   const [packages, setPackages] = useState<{name: string, type: string}[]>([]);
   const [loading, setLoading] = useState(false);
   const [filter, setFilter] = useState('third');
   const [search, setSearch] = useState('');
 
   useEffect(() => {
-    if (isOpen && packages.length === 0) {
+    if (isOpen) {
       loadPackages();
     }
-  }, [isOpen]);
+  }, [isOpen, cacheKey]);
 
   const loadPackages = async () => {
     setLoading(true);
@@ -91,11 +93,22 @@ export function PackageBrowser({ isOpen, onClose, onSelect, executeCommand }: Pa
   );
 }
 
-export function DeviceFileBrowser({ isOpen, onClose, onSelect, executeCommand, initialPath = '/sdcard/' }: DeviceFileBrowserProps) {
+export function DeviceFileBrowser({
+  isOpen,
+  onClose,
+  onSelect,
+  executeCommand,
+  initialPath = '/sdcard/',
+  selectMode = 'file',
+}: DeviceFileBrowserProps) {
   const [currentPath, setCurrentPath] = useState(initialPath);
   const [items, setItems] = useState<{name: string, isDir: boolean}[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (isOpen) setCurrentPath(initialPath);
+  }, [isOpen, initialPath]);
 
   useEffect(() => {
     if (isOpen) loadDirectory(currentPath);
@@ -136,13 +149,18 @@ export function DeviceFileBrowser({ isOpen, onClose, onSelect, executeCommand, i
     setCurrentPath('/' + parts.join('/') + (parts.length > 0 ? '/' : ''));
   };
 
+  const normalizeSelectedDirectory = (path: string) => (path.endsWith('/') ? path : `${path}/`);
+  const canSelectDirectory = selectMode === 'directory' || selectMode === 'both';
+  const canSelectFile = selectMode === 'file' || selectMode === 'both';
+  const title = canSelectDirectory && !canSelectFile ? '选择设备目录' : '选择设备文件';
+
   if (!isOpen) return null;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
       <div className="bg-zinc-900 border border-zinc-800 rounded-xl w-full max-w-lg flex flex-col shadow-2xl overflow-hidden max-h-[80vh]">
         <div className="flex items-center justify-between p-4 border-b border-zinc-800 bg-zinc-900/50">
-          <h3 className="font-medium text-zinc-200">选择设备文件</h3>
+          <h3 className="font-medium text-zinc-200">{title}</h3>
           <button onClick={onClose} className="text-zinc-400 hover:text-zinc-200"><X className="w-5 h-5" /></button>
         </div>
         <div className="p-3 border-b border-zinc-800 flex items-center gap-2 bg-zinc-950">
@@ -160,14 +178,43 @@ export function DeviceFileBrowser({ isOpen, onClose, onSelect, executeCommand, i
           ) : (
             <div className="space-y-1">
               {items.map((item, idx) => (
-                <div key={idx} onClick={() => item.isDir ? setCurrentPath(currentPath + item.name + '/') : onSelect(currentPath + item.name)} className="flex items-center gap-3 px-3 py-2 hover:bg-zinc-800 rounded-lg cursor-pointer transition-colors group">
+                <div
+                  key={idx}
+                  onClick={() => {
+                    if (item.isDir) {
+                      setCurrentPath(currentPath + item.name + '/');
+                    } else if (canSelectFile) {
+                      onSelect(currentPath + item.name);
+                    }
+                  }}
+                  className="flex items-center gap-3 px-3 py-2 hover:bg-zinc-800 rounded-lg cursor-pointer transition-colors group"
+                >
                   {item.isDir ? <Folder className="w-4 h-4 text-emerald-500" /> : <FileIcon className="w-4 h-4 text-zinc-400" />}
                   <span className="text-sm text-zinc-300 group-hover:text-zinc-100 truncate select-none">{item.name}</span>
+                  {item.isDir && canSelectDirectory && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSelect(normalizeSelectedDirectory(currentPath + item.name));
+                      }}
+                      className="ml-auto text-xs px-2 py-1 rounded border border-zinc-700 text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800"
+                    >
+                      选择
+                    </button>
+                  )}
                 </div>
               ))}
             </div>
           )}
         </div>
+        {canSelectDirectory && (
+          <div className="p-3 border-t border-zinc-800 bg-zinc-950 flex justify-end gap-2">
+            <Button onClick={() => onSelect(normalizeSelectedDirectory(currentPath))} variant="primary">
+              选择当前目录
+            </Button>
+          </div>
+        )}
       </div>
     </div>
   );

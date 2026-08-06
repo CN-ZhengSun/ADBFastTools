@@ -68,4 +68,5 @@ src/constants/                # 共享常量
 ## Windows 一键启动
 
 - 双击 `ADBFastTools.bat`
-- 会调用 `start-dev.vbs` 后台启动并打开浏览器
+- 会检查 Node.js、npm、adb 和依赖，然后以 Electron 桌面窗口方式启动
+- 启动完成后命令行窗口会自动退出，应用窗口继续运行

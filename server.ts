@@ -6,6 +6,7 @@ import type { AddressInfo } from "net";
 import { AdbShellManager } from "./src/server/adbShellManager.js";
 import { registerAdbRoutes } from "./src/server/routes/adbRoutes.js";
 import { registerFsRoutes } from "./src/server/routes/fsRoutes.js";
+import { registerSecurityMiddleware } from "./src/server/security.js";
 
 function isDirectRun() {
   const argvPath = process.argv[1];
@@ -23,11 +24,12 @@ export async function startServer(
     10
   );
   const PORT = Number.isFinite(parsedPort) ? parsedPort : 3000;
-  const HOST = options?.host ?? "0.0.0.0";
+  const HOST = options?.host ?? process.env.HOST ?? "127.0.0.1";
   const isProduction =
     options?.forceProduction ?? process.env.NODE_ENV === "production";
 
   app.use(express.json({ limit: "50mb" }));
+  registerSecurityMiddleware(app);
 
   const adbManager = new AdbShellManager();
   registerAdbRoutes(app, adbManager);
